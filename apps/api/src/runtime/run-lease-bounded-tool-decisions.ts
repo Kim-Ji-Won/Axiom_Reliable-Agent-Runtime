@@ -1,3 +1,4 @@
+import { classifyLeaseRunObservation, type LeaseRunIdentity, type LeaseRunObservationStop } from './lease-run-observation.js';
 import { types } from 'node:util';
 import { InvalidRunInputError, parseModelDecision, runIdSchema, validateTask, type ModelDecision } from '@axiom/contracts';
 import type { createRunExecutionProgressRepository, RunExecutionProgress } from '../persistence/run-execution-progress-repository.js';
@@ -17,7 +18,7 @@ export type LeaseToolDependencies = Omit<LeaseDecisionDependencies, 'decide'> &
   Pick<ReturnType<typeof createRunExecutionProgressRepository>, 'tryReserveToolAttempt'> &
   Pick<ReturnType<typeof createRunToolStepRecorder>, 'appendToolSucceededStepWithLease'>;
 
-export type LeaseToolResult = BoundedToolRuntimeResult | {
+export type LeaseToolResult = BoundedToolRuntimeResult | LeaseRunObservationStop | {
   kind: 'initialization_conflict' | 'decision_admission_conflict' | 'tool_admission_conflict' |
     'step_persistence_conflict' | 'checkpoint_conflict';
 };
@@ -151,25 +152,28 @@ export async function runLeaseBoundedToolDecisions(runId: string, dependencies: 
   let attempts = 0;
   let watermark: number | null = null;
   let context: ToolDecisionContext = none;
-  let identity: { task: string; createdAt: number } | undefined;
+  let identity: LeaseRunIdentity | undefined;
   function advances(p: RunExecutionProgress | null, slot: number, tools: number, confirmed: number | null) {
     return validProgress(p, runId, maxDecisions, maxToolAttempts, tools, version + 1, slot, confirmed) && p.createdAt === created;
   }
 
   for (let slot = 1; slot <= maxDecisions; slot++) {
-    const row = await acknowledged(findRunById(runId));
-    if (!validRun(row, runId, 'running')) return { kind: 'decision_admission_conflict' };
-    const task = row.task;
-    const createdAt = Date.prototype.getTime.call(row.createdAt);
-    if (identity && (task !== identity.task || createdAt !== identity.createdAt)) return { kind: 'decision_admission_conflict' };
-    identity ??= { task, createdAt };
-    const run = { ...row, createdAt: new Date(createdAt) };
+    const beforeReservation = classifyLeaseRunObservation(await acknowledged(findRunById(runId)), runId, identity);
+    if (beforeReservation.kind === 'cancellation_observed') return beforeReservation;
+    if (beforeReservation.kind !== 'running') return { kind: 'decision_admission_conflict' };
+    identity ??= beforeReservation.identity;
+    const run: Run = { id: runId, status: 'running', task: identity.task, createdAt: new Date(identity.createdAtMs) };
     const admission = await acknowledged(tryReserveDecision(runId, credentials, version));
     if (!advances(admission, slot, attempts, watermark)) return { kind: 'decision_admission_conflict' };
     version++;
     const previous = context;
     context = none;
+    const beforeDecision = classifyLeaseRunObservation(await acknowledged(findRunById(runId)), runId, identity);
+    if (beforeDecision.kind !== 'running') return beforeDecision;
     const next = await invoke(() => decide(run, previous), decision, (): Decision => ({ kind: 'decision_source_error' }));
+
+    const afterDecision = classifyLeaseRunObservation(await acknowledged(findRunById(runId)), runId, identity);
+    if (afterDecision.kind !== 'running') return afterDecision;
 
     let result: Exclude<BoundedToolRuntimeResult, { kind: 'finalize_conflict' | 'not_started' }> | undefined;
     let followingContext: ToolDecisionContext = none;
@@ -184,8 +188,12 @@ export async function runLeaseBoundedToolDecisions(runId: string, dependencies: 
         version++;
         attempts++;
         // Admission has committed. Only the trusted executor may authorize its handler.
+        const beforeTool = classifyLeaseRunObservation(await acknowledged(findRunById(runId)), runId, identity);
+        if (beforeTool.kind !== 'running') return beforeTool;
         const outcome = await invoke(() => Reflect.apply(execute, executor, [runId, next]), execution,
           (): Execution => ({ kind: 'tool_failed', code: 'execution_unavailable' }));
+        const afterTool = classifyLeaseRunObservation(await acknowledged(findRunById(runId)), runId, identity);
+        if (afterTool.kind !== 'running') return afterTool;
         if (outcome.kind === 'tool_succeeded') followingContext = Object.freeze({ kind: 'tool_result', outcome });
         else result = outcome;
       }
@@ -195,7 +203,7 @@ export async function runLeaseBoundedToolDecisions(runId: string, dependencies: 
       const finished = await acknowledged(tryFinalizeWithStepWithLease(runId, result.kind, credentials));
       if (!finished || !dataRecord(finished, ['run', 'step']) ||
           !validRun(finished.run, runId, result.kind === 'completed' ? 'completed' : 'failed') ||
-          finished.run.task !== task || Date.prototype.getTime.call(finished.run.createdAt) !== createdAt ||
+          finished.run.task !== identity.task || Date.prototype.getTime.call(finished.run.createdAt) !== identity.createdAtMs ||
           !validStep(finished.step, runId, slot, result.kind)) return { kind: 'finalize_conflict' };
       return result;
     }

@@ -8,7 +8,8 @@ import { createInMemoryToolExecutor } from '../../src/tools/in-memory-tool-execu
 import { createRunToolStepRecorder } from '../../src/persistence/run-tool-step-recorder.js';
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { expect, it, vi } from 'vitest';
+import * as preflight from '../../src/tools/tool-dispatch-preflight.js';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { assertDatabaseIdentity, readDatabaseUrl } from '../../../../db/connection.js';
 import { migrate } from '../../../../db/migrate.js';
 import { createDatabase } from '../../src/persistence/database.js';
@@ -50,8 +51,10 @@ function repositories(client: PoolClient, db: { connect(): Promise<PoolClient> }
   return { client, db, deps, runs, progress, leases, handler, inspect: createRunRecoveryInspectionRepository(client).inspectRunRecovery };
 }
 
-async function withSchema(test: (f: ReturnType<typeof repositories>, id: string) => Promise<void>) {
+async function withSchema(test: (f: ReturnType<typeof repositories>, id: string, host: CancellationDb) => Promise<void>) {
   const pool = createDatabase(readDatabaseUrl('test'));
+  // A separate pool prevents reuse of a reservation backend by the cancelling Host.
+  const hostPool = createDatabase(readDatabaseUrl('test'));
   const schema = 'axiom_test_' + randomUUID().replaceAll('-', '');
   let observer: PoolClient | undefined;
   let created = false;
@@ -66,18 +69,19 @@ async function withSchema(test: (f: ReturnType<typeof repositories>, id: string)
     };
     await scope(observer);
     await migrate('test', 'up', schema);
-    const db = { async connect() {
-      const client = await pool.connect();
+    const scoped = (source: typeof pool) => ({ async connect() {
+      const client = await source.connect();
       try { await assertDatabaseIdentity(client, 'test'); await scope(client); return client; }
       catch (error) { client.release(true); throw error; }
-    } };
-    const f = repositories(observer, db);
+    } });
+    const f = repositories(observer, scoped(pool));
     const run = await f.runs.createRun('private task');
-    await test(f, run.id);
+    await test(f, run.id, scoped(hostPool));
+    expect(hostPool.totalCount).toBe(hostPool.idleCount);
     expect(pool.totalCount - pool.idleCount).toBe(1);
   } finally {
     try { if (created) await observer!.query(`DROP SCHEMA "${schema}" CASCADE`); }
-    finally { observer?.release(); await pool.end(); }
+    finally { observer?.release(); await Promise.all([pool.end(), hostPool.end()]); }
   }
 }
 
@@ -422,24 +426,41 @@ it.each([
   }));
 
 it.each(['before claim', 'decision pending', 'handler pending', 'reservation ACK pending'] as const)(
-  'cancels at %s with an actual Worker, Executor and Host grant', async phase => withSchema(async (f, id) => {
+  'cancels at %s with an actual Worker, Executor and Host grant', async phase => withSchema(async (f, id, host) => {
     const scope = { runId: id, toolName: request.toolName, arguments: request.arguments };
     const policy = createToolAuthorizationPolicy([{ ...scope, effect: 'approval_required' }]);
     const grant = createToolApprovalGrant(policy, { ...scope, kind: 'pending_authorization' }, 300);
     const gate = vi.fn(createToolApprovalPermit(policy, grant));
-    const cancel = createRunCancellationRepository(f.db);
+    const cancelConnection = observeConnection(host);
+    const cancel = createRunCancellationRepository(cancelConnection.db);
+    const reader = (await f.client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    const statuses: string[] = [];
+    const events: string[] = [];
+    const reserving = observeConnection(f.db, undefined, () => events.push('Tool COMMIT'));
+    const progress = createRunExecutionProgressRepository(reserving.db);
+    const prepare = vi.spyOn(preflight, 'prepareToolDispatch');
+    onTestFinished(() => { prepare.mockRestore(); });
+    const registry = createToolRegistry([{ name: 'echo', inputSchema: z.strictObject({ message: z.string() }) }]);
+    const lookup = vi.fn(registry.lookup);
     const proceed = latch();
-    let waiting = false;
-    const pause = async () => { waiting = true; await proceed.promise; };
+    const reached = latch();
+    const pause = async () => { reached.open(); await proceed.promise; };
     if (phase === 'handler pending') f.handler.mockImplementationOnce(async () => { await pause(); return output; });
     if (phase === 'decision pending') f.deps.decide.mockReset().mockImplementationOnce(async () => { await pause(); return request; });
     f.deps.executor.execute.mockImplementation(createInMemoryToolExecutor({
-      registry: createToolRegistry([{ name: 'echo', inputSchema: z.strictObject({ message: z.string() }) }]),
+      registry: { ...registry, lookup },
       handlers: [{ name: 'echo', handle: f.handler }], permitExecution: gate,
     }).execute);
-    const deps = { ...f.deps, async tryReserveToolAttempt(...args: Parameters<typeof f.deps.tryReserveToolAttempt>) {
-      const result = await f.deps.tryReserveToolAttempt(...args);
+    lookup.mockClear(); // Exclude handler registration from dispatch counts.
+    const deps = { ...f.deps, async findRunById(runId: string) {
+      const row = await f.runs.findRunById(runId);
+      statuses.push(row?.status ?? 'missing');
+      events.push('read ' + row?.status);
+      return row;
+    }, async tryReserveToolAttempt(...args: Parameters<typeof f.deps.tryReserveToolAttempt>) {
+      const result = await progress.tryReserveToolAttempt(...args);
       if (phase === 'reservation ACK pending' && result) await pause();
+      events.push('Tool ACK');
       return result;
     } };
     if (phase === 'before claim') expect(await cancel.tryCancelRun(id)).not.toBeNull();
@@ -447,29 +468,47 @@ it.each(['before claim', 'decision pending', 'handler pending', 'reservation ACK
     void job.catch(() => {});
     try {
       if (phase !== 'before claim') {
-        await waitForDb(async () => waiting);
+        await Promise.race([reached.promise, job.then(() => { throw Error('Worker stopped before barrier'); })]);
         const calls = phase === 'handler pending' ? 1 : 0;
         expect(f.handler).toHaveBeenCalledTimes(calls);
         expect(gate).toHaveBeenCalledTimes(calls);
         const snapshot = await f.progress.getProgressSnapshot(id);
         expect(snapshot).toMatchObject({ decisionsReserved: 1, toolAttemptsReserved: phase === 'decision pending' ? 0 : 1 });
         expect(await cancel.tryCancelRun(id)).toEqual({ kind: 'cancelled', runId: id, stepNo: 1 });
+        events.push('cancel COMMIT');
         expect(inspectToolApprovalGrant(grant).kind).toBe(calls ? 'consumed' : 'active');
       }
     } finally { proceed.open(); await job; }
-    const admitted = phase === 'handler pending' || phase === 'reservation ACK pending';
-    expect(await job).toEqual({ kind: phase === 'before claim' ? 'not_started' :
-      phase === 'decision pending' ? 'tool_admission_conflict' : 'step_persistence_conflict' });
+    const admitted = phase === 'handler pending';
+    const reserved = admitted || phase === 'reservation ACK pending';
+    expect(await job).toEqual({ kind: phase === 'before claim' ? 'not_started' : 'cancellation_observed' });
     expect(await execute(id, deps, options)).toEqual({ kind: 'not_started' });
     expect(f.deps.decide).toHaveBeenCalledTimes(phase === 'before claim' ? 0 : 1);
+    expect(f.deps.executor.execute).toHaveBeenCalledTimes(admitted ? 1 : 0);
+    expect(prepare).toHaveBeenCalledTimes(admitted ? 1 : 0);
+    expect(lookup).toHaveBeenCalledTimes(admitted ? 1 : 0);
     expect(f.handler).toHaveBeenCalledTimes(admitted ? 1 : 0);
     expect(gate).toHaveBeenCalledTimes(admitted ? 1 : 0);
     expect(inspectToolApprovalGrant(grant).kind).toBe(admitted ? 'consumed' : 'active');
     expect(await f.inspect(id)).toMatchObject({ category: 'terminal_observed', status: 'cancelled',
-      ambiguousToolAttempt: admitted, unconfirmedNonterminalStep: false,
-      progress: phase === 'before claim' ? null : { decisionsReserved: 1, toolAttemptsReserved: admitted ? 1 : 0,
-        checkpointVersion: admitted ? 2 : 1, lastConfirmedStepNo: null } });
+      ambiguousToolAttempt: reserved, unconfirmedNonterminalStep: false,
+      progress: phase === 'before claim' ? null : { decisionsReserved: 1, toolAttemptsReserved: reserved ? 1 : 0,
+        checkpointVersion: reserved ? 2 : 1, lastConfirmedStepNo: null } });
     expect(await steps(f.client, id)).toEqual([{ step_no: 1, result_kind: 'cancelled' }]);
+    const reads = { 'before claim': 0, 'decision pending': 3, 'handler pending': 5, 'reservation ACK pending': 4 }[phase];
+    expect(statuses).toEqual(reads ? [...Array<string>(reads - 1).fill('running'), 'cancelled'] : []);
+    expect(cancelConnection.pid()).toBeGreaterThan(0);
+    expect(cancelConnection.pid()).not.toBe(reader);
+    if (reserved) {
+      expect(reserving.pid()).toBeGreaterThan(0);
+      expect(reserving.pid()).not.toBe(cancelConnection.pid());
+    }
+    if (phase === 'reservation ACK pending') {
+      expect(events).toEqual(['read running', 'read running', 'read running', 'Tool COMMIT', 'cancel COMMIT', 'Tool ACK', 'read cancelled']);
+    }
+    console.info('C2 Worker boundary', { phase, reader, writer: cancelConnection.pid(), statuses,
+      reservationPid: reserving.pid(), events, reserved, executor: f.deps.executor.execute.mock.calls.length,
+      preflight: prepare.mock.calls.length, lookup: lookup.mock.calls.length, gate: gate.mock.calls.length, handler: f.handler.mock.calls.length, grant: inspectToolApprovalGrant(grant).kind });
   }));
 
 it('observes an atomic cancellation pair across snapshots despite a lost COMMIT response', async () => withSchema(async (f, id) => {
@@ -535,3 +574,151 @@ it('rolls back the Run update and marker when COMMIT has not been sent', async (
   expect(await f.runs.findRunById(id)).toMatchObject({ status: 'queued' });
   expect(await steps(f.client, id)).toEqual([]);
 }));
+
+it.each(['decision_only', 'tool_enabled'] as const)(
+  'observes a committed cancellation after Decision reservation ACK in %s', async mode => withSchema(async (f, id, host) => {
+    const committed = latch();
+    const deliver = latch();
+    const writer = observeConnection(host);
+    const reader = (await f.client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    const events: string[] = [];
+    const reserving = observeConnection(f.db, undefined, () => events.push('Decision COMMIT'));
+    const progress = createRunExecutionProgressRepository(reserving.db);
+    const common = {
+      ...f.deps,
+      async findRunById(runId: string) {
+        const row = await f.runs.findRunById(runId);
+        events.push('read ' + row?.status);
+        return row;
+      },
+      async tryReserveDecision(...args: Parameters<typeof f.deps.tryReserveDecision>) {
+        const result = await progress.tryReserveDecision(...args);
+        expect(result?.decisionsReserved).toBe(1);
+        committed.open();
+        await deliver.promise;
+        events.push('Decision ACK');
+        return result;
+      },
+    };
+    const { executor, appendToolSucceededStepWithLease, tryReserveToolAttempt, decide, ...decisionDeps } = common;
+    const dispatch = () => mode === 'tool_enabled' ? execute(id, common, options) :
+      execute(id, { ...decisionDeps, decide: run => decide(run, { kind: 'none' }) },
+        { ...options, mode, maxToolAttempts: 0 });
+    const job = dispatch();
+    try {
+      await Promise.race([committed.promise, job.then(() => { throw Error('Worker stopped before reservation'); })]);
+      expect(await f.progress.getProgressSnapshot(id)).toMatchObject({ decisionsReserved: 1, checkpointVersion: 1 });
+      expect(await createRunCancellationRepository(writer.db).tryCancelRun(id)).toStrictEqual({ kind: 'cancelled', runId: id, stepNo: 1 });
+      events.push('cancel COMMIT');
+    } finally { deliver.open(); await job; }
+    expect(await job).toStrictEqual({ kind: 'cancellation_observed' });
+    expect(await dispatch()).toStrictEqual({ kind: 'not_started' });
+    expect(events).toEqual(['read running', 'Decision COMMIT', 'cancel COMMIT', 'Decision ACK', 'read cancelled']);
+    expect(writer.pid()).toBeGreaterThan(0);
+    expect(writer.pid()).not.toBe(reader);
+    expect(reserving.pid()).toBeGreaterThan(0);
+    expect(reserving.pid()).not.toBe(writer.pid());
+    expect(decide).not.toHaveBeenCalled();
+    expect(executor.execute).not.toHaveBeenCalled();
+    expect(await f.inspect(id)).toMatchObject({ status: 'cancelled', progress: { decisionsReserved: 1,
+      toolAttemptsReserved: 0, checkpointVersion: 1, lastConfirmedStepNo: null } });
+    expect(await steps(f.client, id)).toEqual([{ step_no: 1, result_kind: 'cancelled' }]);
+    console.info('C2 Decision reservation ACK', { mode, reader, reservationPid: reserving.pid(), writer: writer.pid(), events });
+  }));
+
+it.each(['before watermark', 'next slot'] as const)(
+  'preserves an earlier committed tool Step when cancellation occurs at %s', async phase => withSchema(async (f, id) => {
+    const cancel = createRunCancellationRepository(f.db);
+    const deps = { ...f.deps, async tryConfirmCommittedStep(...args: Parameters<typeof f.deps.tryConfirmCommittedStep>) {
+      if (phase === 'before watermark') expect(await cancel.tryCancelRun(id)).not.toBeNull();
+      const ack = await f.deps.tryConfirmCommittedStep(...args);
+      if (phase === 'next slot') {
+        expect(ack?.lastConfirmedStepNo).toBe(1);
+        expect(await cancel.tryCancelRun(id)).not.toBeNull();
+      }
+      return ack;
+    } };
+    expect(await execute(id, deps, options)).toStrictEqual({
+      kind: phase === 'before watermark' ? 'checkpoint_conflict' : 'cancellation_observed',
+    });
+    expect(f.deps.decide).toHaveBeenCalledTimes(1);
+    expect(f.deps.executor.execute).toHaveBeenCalledTimes(1);
+    expect(await steps(f.client, id)).toEqual([
+      { step_no: 1, result_kind: 'tool_succeeded' }, { step_no: 2, result_kind: 'cancelled' },
+    ]);
+    expect(await f.inspect(id)).toMatchObject({ status: 'cancelled', ambiguousToolAttempt: false,
+      unconfirmedNonterminalStep: phase === 'before watermark', progress: { decisionsReserved: 1, toolAttemptsReserved: 1,
+        lastConfirmedStepNo: phase === 'before watermark' ? null : 1 } });
+  }));
+
+it.each(['R1', 'R3'] as const)('uses a fresh statement after settlement when %s returned an older snapshot',
+  async boundary => withSchema(async (f, id) => {
+    const scope = { runId: id, toolName: request.toolName, arguments: request.arguments };
+    const policy = createToolAuthorizationPolicy([{ ...scope, effect: 'approval_required' }]);
+    const grant = createToolApprovalGrant(policy, { ...scope, kind: 'pending_authorization' }, 300);
+    const permit = vi.fn(createToolApprovalPermit(policy, grant));
+    const real = createInMemoryToolExecutor({
+      registry: createToolRegistry([{ name: 'echo', inputSchema: z.strictObject({ message: z.string() }) }]),
+      handlers: [{ name: 'echo', handle: f.handler }], permitExecution: permit,
+    });
+    f.deps.executor.execute.mockImplementation(real.execute);
+    const writer = observeConnection(f.db);
+    const reader = (await f.client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    const snapshotReady = latch();
+    const deliver = latch();
+    const events: string[] = [];
+    const tool = boundary === 'R3';
+    let reads = 0;
+    const deps = { ...f.deps, async findRunById(runId: string) {
+      const row = await f.runs.findRunById(runId);
+      reads++;
+      if (reads === (tool ? 4 : 2)) {
+        expect(row?.status).toBe('running');
+        events.push('SELECT running');
+        snapshotReady.open();
+        await deliver.promise;
+        events.push('deliver running');
+      } else if (row?.status === 'cancelled') events.push('SELECT cancelled');
+      return row;
+    } };
+    const job = execute(id, deps, options);
+    try {
+      await Promise.race([snapshotReady.promise, job.then(() => { throw Error('Worker stopped before snapshot'); })]);
+      expect(f.deps.decide).toHaveBeenCalledTimes(tool ? 1 : 0);
+      expect(f.handler).not.toHaveBeenCalled();
+      expect(await f.progress.getProgressSnapshot(id)).toMatchObject({ decisionsReserved: 1, toolAttemptsReserved: tool ? 1 : 0 });
+      expect(await createRunCancellationRepository(writer.db).tryCancelRun(id)).toStrictEqual({ kind: 'cancelled', runId: id, stepNo: 1 });
+      events.push('cancel COMMIT');
+    } finally { deliver.open(); await job; }
+    expect(await job).toStrictEqual({ kind: 'cancellation_observed' });
+    expect(events).toEqual(['SELECT running', 'cancel COMMIT', 'deliver running', 'SELECT cancelled']);
+    expect(writer.pid()).toBeGreaterThan(0);
+    expect(writer.pid()).not.toBe(reader);
+    expect(f.deps.decide).toHaveBeenCalledTimes(1);
+    expect(f.deps.executor.execute).toHaveBeenCalledTimes(tool ? 1 : 0);
+    expect(permit).toHaveBeenCalledTimes(tool ? 1 : 0);
+    expect(f.handler).toHaveBeenCalledTimes(tool ? 1 : 0);
+    expect(inspectToolApprovalGrant(grant).kind).toBe(tool ? 'consumed' : 'active');
+    expect(await f.inspect(id)).toMatchObject({ status: 'cancelled', ambiguousToolAttempt: tool,
+      progress: { decisionsReserved: 1, toolAttemptsReserved: tool ? 1 : 0, lastConfirmedStepNo: null } });
+    expect(await steps(f.client, id)).toEqual([{ step_no: 1, result_kind: 'cancelled' }]);
+    console.info('C2 statement snapshot', { boundary, reader, writer: writer.pid(), events,
+      decisions: f.deps.decide.mock.calls.length, handlers: f.handler.mock.calls.length, grant: inspectToolApprovalGrant(grant).kind });
+  }));
+
+it('delivers confirmed Tool context once and retains the earlier watermark on later-slot cancellation', async () =>
+  withSchema(async (f, id) => {
+    const cancel = createRunCancellationRepository(f.db);
+    f.deps.decide.mockReset().mockReturnValueOnce(request).mockImplementationOnce(async (_run, context) => {
+      expect(context).toMatchObject({ kind: 'tool_result', outcome: { kind: 'tool_succeeded', output } });
+      expect(await f.progress.getProgressSnapshot(id)).toMatchObject({ lastConfirmedStepNo: 1, decisionsReserved: 2 });
+      expect(await cancel.tryCancelRun(id)).toEqual({ kind: 'cancelled', runId: id, stepNo: 2 });
+      return { kind: 'continue' };
+    });
+    expect(await execute(id, f.deps, { ...options, maxDecisions: 3 })).toStrictEqual({ kind: 'cancellation_observed' });
+    expect(f.deps.decide.mock.calls.map(call => call[1].kind)).toEqual(['none', 'tool_result']);
+    expect(f.handler).toHaveBeenCalledTimes(1);
+    expect(await f.inspect(id)).toMatchObject({ status: 'cancelled', ambiguousToolAttempt: false,
+      unconfirmedNonterminalStep: false, progress: { decisionsReserved: 2, toolAttemptsReserved: 1, lastConfirmedStepNo: 1 } });
+    expect(await steps(f.client, id)).toEqual([{ step_no: 1, result_kind: 'tool_succeeded' }, { step_no: 2, result_kind: 'cancelled' }]);
+  }));
