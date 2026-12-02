@@ -228,3 +228,67 @@ it('executes inspectable callbacks including keyword and computed methods', asyn
   }
   expect(touched).not.toHaveBeenCalled();
 });
+
+for (const mode of ['decision_only', 'tool_enabled'] as const) {
+  it.each(['cancellation_observed', 'run_observation_conflict'] as const)(mode + ' forwards %s by identity', async kind => {
+    const result = { kind };
+    const d = vi.spyOn(decisionRuntime, 'runLeaseBoundedDecisions').mockResolvedValue(result);
+    const t = vi.spyOn(toolRuntime, 'runLeaseBoundedToolDecisions').mockResolvedValue(result);
+    const job = mode === 'decision_only' ? runOneShotWorker(id, decisionOnly(fixture(2, 0)), decision)
+      : runOneShotWorker(id, fixture(), tool);
+    expect(await job).toBe(result);
+    expect(d).toHaveBeenCalledTimes(mode === 'decision_only' ? 1 : 0);
+    expect(t).toHaveBeenCalledTimes(mode === 'tool_enabled' ? 1 : 0);
+  });
+
+  for (const boundary of mode === 'tool_enabled' ? [0, 1, 2, 3, 4] : [0, 1, 2]) {
+    const cases = ['cancelled', 'missing', 'malformed', 'other terminal', 'wrong Run', 'reject', 'throw',
+      'thenable', 'promise proxy', 'own then', 'own constructor'];
+    if (boundary > 0) cases.push('changed identity');
+    it.each(cases)(mode + ' R' + boundary + ' stops at %s', async failure => {
+      const deps = fixture(2, mode === 'decision_only' ? 0 : 1);
+      const only = decisionOnly(deps);
+      deps.decide.mockReturnValue(request);
+      let reads = 0;
+      const error = Error('private observation failure');
+      const unsafe = vi.fn((): never => { throw error; });
+      // Mock call tracking inspects returned Promises. Hand the value directly to the Runtime.
+      const findRunById: Dependencies['findRunById'] = () => {
+        if (reads++ < boundary) return Promise.resolve(run);
+        switch (failure) {
+          case 'cancelled': return Promise.resolve({ ...run, status: 'cancelled' });
+          case 'missing': return Promise.resolve(null);
+          case 'malformed': return Promise.resolve({ ...run, privateField: true });
+          case 'other terminal': return Promise.resolve({ ...run, status: 'completed' });
+          case 'wrong Run': return Promise.resolve({ ...run, status: 'cancelled', id: ownerId });
+          case 'changed identity': return Promise.resolve({ ...run, status: 'cancelled', task: 'different' });
+          case 'reject': return Promise.reject(error);
+          case 'throw': throw error;
+          case 'thenable': return { get then() { return unsafe(); } } as never;
+          case 'promise proxy': return new Proxy(Promise.resolve(run), { get: unsafe, getPrototypeOf: unsafe });
+          case 'own then': return Object.defineProperty(Promise.resolve(run), 'then', { get: unsafe });
+          case 'own constructor': return Object.defineProperty(Promise.resolve(run), 'constructor', { get: unsafe });
+          default: throw Error('Unknown test case');
+        }
+      };
+      const job = mode === 'decision_only' ? runOneShotWorker(id, { ...only, findRunById }, decision) :
+        runOneShotWorker(id, { ...deps, findRunById }, tool);
+      if (failure === 'reject' || failure === 'throw') await expect(job).rejects.toBe(error);
+      else if (['thenable', 'promise proxy', 'own then', 'own constructor'].includes(failure)) {
+        await expect(job).rejects.toThrow(/^Invalid persistence response$/);
+      } else {
+        const kind = failure === 'cancelled' ? 'cancellation_observed' :
+          boundary === 0 ? 'decision_admission_conflict' : 'run_observation_conflict';
+        await expect(job).resolves.toStrictEqual({ kind });
+      }
+      expect(unsafe).not.toHaveBeenCalled();
+      expect(reads).toBe(boundary + 1);
+      expect(deps.tryReserveDecision).toHaveBeenCalledTimes(boundary >= 1 ? 1 : 0);
+      expect((mode === 'decision_only' ? only : deps).decide).toHaveBeenCalledTimes(boundary >= 2 ? 1 : 0);
+      expect(deps.tryReserveToolAttempt).toHaveBeenCalledTimes(boundary >= 3 ? 1 : 0);
+      expect(deps.executor.execute).toHaveBeenCalledTimes(boundary === 4 ? 1 : 0);
+      for (const write of [deps.tryFinalizeWithStepWithLease, deps.tryConfirmCommittedStep,
+        deps.appendToolSucceededStepWithLease, deps.appendContinuedStepWithLease]) expect(write).not.toHaveBeenCalled();
+    });
+  }
+}

@@ -86,6 +86,7 @@ for (const [stage, conflict, calls] of stages) {
     if (failure === 'refusal') await expect(result).resolves.toEqual({ kind: conflict });
     else await expect(result).rejects.toBe(error);
     expect(deps[stage]).toHaveBeenCalledTimes(1);
+    if (stage === 'tryReserveDecision') expect(deps.findRunById).toHaveBeenCalledTimes(1);
     expect(deps.decide).toHaveBeenCalledTimes(calls);
     expect(deps.tryClaimRunLease).toHaveBeenCalledTimes(1);
     if (stage !== 'tryFinalizeWithStepWithLease') expect(deps.tryFinalizeWithStepWithLease).not.toHaveBeenCalled();
@@ -165,8 +166,8 @@ it('captures inputs before claim and waits for each acknowledgement', async () =
   mutable.maxDecisions = 1;
   mutable.ownerId = randomUUID();
   wrappers.decide = vi.fn(trap);
-  const order = ['tryClaimRunLease', 'initializeProgress', 'findRunById', 'tryReserveDecision', 'decide',
-    'appendContinuedStepWithLease', 'tryConfirmCommittedStep', 'findRunById', 'tryReserveDecision', 'decide', 'tryFinalizeWithStepWithLease'];
+  const order = ['tryClaimRunLease', 'initializeProgress', 'findRunById', 'tryReserveDecision', 'findRunById', 'decide', 'findRunById',
+    'appendContinuedStepWithLease', 'tryConfirmCommittedStep', 'findRunById', 'tryReserveDecision', 'findRunById', 'decide', 'findRunById', 'tryFinalizeWithStepWithLease'];
   for (const [index, name] of order.entries()) {
     if (name === 'decide') continue;
     await vi.waitFor(() => expect(barriers.has(name)).toBe(true));
@@ -291,3 +292,71 @@ it.each([
   expect(deps.tryFinalizeWithStepWithLease).toHaveBeenCalledTimes(1);
   expect(deps.tryConfirmCommittedStep).not.toHaveBeenCalled();
 });
+
+it('pins callback-independent metadata for all five decision slots', async () => {
+  const deps = fixture(5);
+  deps.decide.mockImplementation(value => {
+    expect(value.task).toBe(run.task);
+    expect(value.createdAt.getTime()).toBe(date.getTime());
+    value.task = 'caller mutation';
+    value.createdAt.setTime(0);
+    return { kind: 'continue' };
+  });
+  expect(await execute(id, deps, { ...options, maxDecisions: 5 })).toEqual({ kind: 'decision_limit_exceeded' });
+  expect(deps.findRunById).toHaveBeenCalledTimes(15);
+});
+
+it('enters Decision in the reaction to the fresh read', async () => {
+  const deps = fixture();
+  deps.findRunById.mockResolvedValueOnce(run);
+  let entered!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
+  let deliver!: (value: typeof run) => void;
+  const response = new Promise<typeof run>(resolve => { deliver = resolve; });
+  deps.findRunById.mockImplementationOnce(() => { entered(); return response; });
+  const order: string[] = [];
+  deps.decide.mockImplementationOnce(() => { order.push('callback'); return { kind: 'final', content: 'ok' }; });
+  const job = execute(id, deps, options);
+  try {
+    await Promise.race([waiting, job.then(() => { throw Error('Stopped before observation'); })]);
+    // The Runtime already awaits this promise. Its continuation runs before this later reaction.
+    void response.then(() => order.push('later reaction'));
+  } finally { deliver(run); await job; }
+  expect(order).toEqual(['callback', 'later reaction']);
+});
+
+it.each(['final', 'continue', 'tool_request', 'invalid', 'throw', 'reject'] as const)(
+  'observes cancellation after Decision %s settles', async candidate => {
+    const deps = fixture();
+    deps.findRunById.mockResolvedValueOnce(run).mockResolvedValueOnce(run).mockResolvedValueOnce({ ...run, status: 'cancelled' });
+    deps.decide.mockImplementationOnce(() => {
+      if (candidate === 'throw') throw Error('private');
+      if (candidate === 'reject') return Promise.reject(Error('private'));
+      if (candidate === 'final') return { kind: 'final', content: 'private' };
+      if (candidate === 'tool_request') return { kind: candidate, toolName: 'echo', arguments: {} };
+      return { kind: candidate };
+    });
+    expect(await execute(id, deps, options)).toStrictEqual({ kind: 'cancellation_observed' });
+    expect(deps.decide).toHaveBeenCalledTimes(1);
+    expect(deps.tryFinalizeWithStepWithLease).not.toHaveBeenCalled();
+    expect(deps.appendContinuedStepWithLease).not.toHaveBeenCalled();
+  });
+
+it.each(['cancelled', 'cancellation_observed'])('rejects a model-supplied %s marker', async kind => {
+  const deps = fixture();
+  deps.decide.mockReturnValue({ kind });
+  expect(await execute(id, deps, options)).toEqual({ kind: 'invalid_decision' });
+});
+
+it.each([{ task: 'changed' }, { createdAt: new Date(date.getTime() + 1) }])(
+  'preserves the first identity at the next decision-only R0 %#', async change => {
+    const deps = fixture();
+    for (let read = 0; read < 3; read++) deps.findRunById.mockResolvedValueOnce(run);
+    deps.findRunById.mockResolvedValueOnce({ ...run, ...change });
+    expect(await execute(id, deps, options)).toStrictEqual({ kind: 'decision_admission_conflict' });
+    expect(deps.decide).toHaveBeenCalledTimes(1);
+    expect(deps.tryReserveDecision).toHaveBeenCalledTimes(1);
+    expect(deps.appendContinuedStepWithLease).toHaveBeenCalledTimes(1);
+    expect(deps.tryConfirmCommittedStep).toHaveBeenCalledTimes(1);
+    expect(deps.tryFinalizeWithStepWithLease).not.toHaveBeenCalled();
+  });

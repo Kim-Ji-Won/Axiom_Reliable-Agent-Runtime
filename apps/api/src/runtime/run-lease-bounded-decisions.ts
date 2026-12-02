@@ -1,3 +1,4 @@
+import { classifyLeaseRunObservation, type LeaseRunIdentity, type LeaseRunObservationStop } from './lease-run-observation.js';
 import { types } from 'node:util';
 import { InvalidRunInputError, runIdSchema, validateTask } from '@axiom/contracts';
 import type { createRunExecutionLeaseRepository } from '../persistence/run-execution-lease-repository.js';
@@ -24,7 +25,7 @@ export type LeaseDecisionDependencies =
   Pick<ReturnType<typeof createAtomicRunFinalizer>, 'tryFinalizeWithStepWithLease'> &
   { decide(run: Run): unknown };
 
-export type LeaseDecisionResult = RuntimeResult | {
+export type LeaseDecisionResult = RuntimeResult | LeaseRunObservationStop | {
   kind: 'initialization_conflict' | 'decision_admission_conflict' | 'step_persistence_conflict' | 'checkpoint_conflict';
 };
 
@@ -114,14 +115,19 @@ export async function runLeaseBoundedDecisions(runId: string, dependencies: Leas
   let version = progress.checkpointVersion;
   let watermark = progress.lastConfirmedStepNo;
 
+  let identity: LeaseRunIdentity | undefined;
   for (let slot = 1; slot <= maxDecisions; slot++) {
-    const row = await acknowledged(findRunById(runId));
-    if (!validRun(row, runId, 'running')) return { kind: 'decision_admission_conflict' };
-    const run = { ...row, createdAt: new Date(Date.prototype.getTime.call(row.createdAt)) };
+    const beforeReservation = classifyLeaseRunObservation(await acknowledged(findRunById(runId)), runId, identity);
+    if (beforeReservation.kind === 'cancellation_observed') return beforeReservation;
+    if (beforeReservation.kind !== 'running') return { kind: 'decision_admission_conflict' };
+    identity ??= beforeReservation.identity;
+    const run: Run = { id: runId, status: 'running', task: identity.task, createdAt: new Date(identity.createdAtMs) };
     progress = await acknowledged(tryReserveDecision(runId, credentials, version));
     if (!validProgress(progress, runId, maxDecisions, version + 1, slot, watermark)) return { kind: 'decision_admission_conflict' };
     version = progress.checkpointVersion;
 
+    const beforeDecision = classifyLeaseRunObservation(await acknowledged(findRunById(runId)), runId, identity);
+    if (beforeDecision.kind !== 'running') return beforeDecision;
     const decision = await decideOnce(run, () => {
       const raw = decide(run);
       if (nativePromise(raw)) return raw;
@@ -130,6 +136,9 @@ export async function runLeaseBoundedDecisions(runId: string, dependencies: Leas
           ![Object.prototype, null].includes(Object.getPrototypeOf(raw)) || 'then' in raw) return Promise.resolve(null);
       return Promise.resolve(raw);
     });
+
+    const afterDecision = classifyLeaseRunObservation(await acknowledged(findRunById(runId)), runId, identity);
+    if (afterDecision.kind !== 'running') return afterDecision;
 
     if (decision.kind === 'continue' && slot < maxDecisions) {
       const step = await acknowledged(appendContinuedStepWithLease(runId, credentials));
@@ -149,7 +158,7 @@ export async function runLeaseBoundedDecisions(runId: string, dependencies: Leas
     const finished = await acknowledged(tryFinalizeWithStepWithLease(runId, result.kind, credentials));
     if (!finished || !dataRecord(finished, ['run', 'step']) ||
         !validRun(finished.run, runId, result.kind === 'completed' ? 'completed' : 'failed') ||
-        finished.run.task !== row.task || Date.prototype.getTime.call(finished.run.createdAt) !== Date.prototype.getTime.call(row.createdAt) ||
+        finished.run.task !== identity.task || Date.prototype.getTime.call(finished.run.createdAt) !== identity.createdAtMs ||
         !dataRecord(finished.step, ['runId', 'stepNo', 'resultKind', 'createdAt']) || finished.step.runId !== runId ||
         !validDate(finished.step.createdAt) || finished.step.resultKind !== result.kind || finished.step.stepNo !== slot) return { kind: 'finalize_conflict' };
     return result;
