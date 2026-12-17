@@ -20,6 +20,8 @@ import { createRunContinueRecorder } from '../../src/persistence/run-continue-re
 import { createAtomicRunFinalizer } from '../../src/persistence/atomic-run-finalizer.js';
 import type { LeaseToolDependencies } from '../../src/runtime/run-lease-bounded-tool-decisions.js';
 
+import * as worker from '../../src/runtime/run-one-shot-worker.js';
+import { createBudgetedOneShotWorker } from '../../src/runtime/run-budgeted-one-shot-worker.js';
 import { runOneShotWorker as execute } from '../../src/runtime/run-one-shot-worker.js';
 import { createRunRecoveryInspectionRepository } from '../../src/persistence/run-recovery-inspection-repository.js';
 
@@ -722,3 +724,109 @@ it('delivers confirmed Tool context once and retains the earlier watermark on la
       unconfirmedNonterminalStep: false, progress: { decisionsReserved: 2, toolAttemptsReserved: 1, lastConfirmedStepNo: 1 } });
     expect(await steps(f.client, id)).toEqual([{ step_no: 1, result_kind: 'tool_succeeded' }, { step_no: 2, result_kind: 'cancelled' }]);
   }));
+
+it('P4-D denies 3/0 before any DB access at Host 2/0 and leaves a fresh Run intact', async () => withSchema(async (f, id) => {
+  const invoke = createBudgetedOneShotWorker({ kind: 'limits', maxDecisions: 2, maxToolAttempts: 0 });
+  const observe = async () => ({
+    run: await f.runs.findRunById(id),
+    counts: (await f.client.query(`SELECT
+      (SELECT count(*)::int FROM run_execution_leases WHERE run_id=$1) AS leases,
+      (SELECT count(*)::int FROM run_execution_progress WHERE run_id=$1) AS progress,
+      (SELECT count(*)::int FROM run_steps WHERE run_id=$1) AS steps,
+      (SELECT count(*)::int FROM run_tool_results WHERE run_id=$1) AS results`, [id])).rows[0],
+  });
+  const before = await observe();
+  expect(before.run?.status).toBe('queued');
+  expect(before.counts).toStrictEqual({ leases: 0, progress: 0, steps: 0, results: 0 });
+
+  // Count only application calls. The setup and observer use the same scoped fixture.
+  const dispatch = vi.spyOn(worker, 'runOneShotWorker');
+  const connect = vi.spyOn(f.db, 'connect');
+  const query = vi.spyOn(f.client, 'query');
+  const { executor, tryClaimRunLease, decide, ...methods } = f.deps;
+  const spies = (Object.keys(methods) as (keyof typeof methods)[]).map(key => vi.spyOn(f.deps, key));
+  const calls = [tryClaimRunLease, decide, ...spies];
+  try {
+    const result = await invoke(id, f.deps, { ...options, maxDecisions: 3, maxToolAttempts: 0 });
+    expect(result).toStrictEqual({ kind: 'execution_budget_denied', reason: 'exceeds_policy' });
+    for (const fn of [dispatch, connect, query, ...calls, executor.execute, f.handler]) expect(fn).not.toHaveBeenCalled();
+    console.info('P4-D denied', { result, worker: dispatch.mock.calls.length, connect: connect.mock.calls.length,
+      query: query.mock.calls.length, callbacks: calls.reduce((n, fn) => n + fn.mock.calls.length, 0),
+      executor: executor.execute.mock.calls.length, handler: f.handler.mock.calls.length });
+  } finally {
+    for (const spy of [dispatch, connect, query, ...spies]) spy.mockRestore();
+  }
+  const after = await observe();
+  expect(after).toStrictEqual(before);
+  console.info('P4-D unchanged', { status: after.run?.status, ...after.counts });
+
+  // Two explicit calls with one shared Host policy still have independent Run budgets.
+  const other = await f.runs.createRun('second task');
+  f.deps.decide.mockReset().mockReturnValue(final);
+  for (const runId of [id, other.id]) {
+    const result = await invoke(runId, f.deps, { ...options, maxDecisions: 1, maxToolAttempts: -0 });
+    expect(result).toStrictEqual({ kind: 'completed', content: 'done' });
+    expect(await f.progress.getProgressSnapshot(runId)).toMatchObject({ runId, maxDecisions: 1, maxToolAttempts: 0,
+      decisionsReserved: 1, toolAttemptsReserved: 0, checkpointVersion: 1, runStatus: 'completed' });
+  }
+  expect(f.deps.decide).toHaveBeenCalledTimes(2);
+  expect(f.handler).not.toHaveBeenCalled();
+}));
+
+it('P4-D commits requested 2/0 under Host 3/1 before R0 and never reinitializes on a second call', async () => withSchema(async (f, id) => {
+  const invoke = createBudgetedOneShotWorker({ kind: 'limits', maxDecisions: 3, maxToolAttempts: 1 });
+  const request = { ...options, maxToolAttempts: 0 } as const;
+  const writer = observeConnection(f.db);
+  const progress = createRunExecutionProgressRepository(writer.db);
+  const committed = latch();
+  const resume = latch();
+  const initializeProgress = vi.fn<typeof f.deps.initializeProgress>(async (...args) => {
+    const acknowledged = await progress.initializeProgress(...args);
+    committed.open();
+    await resume.promise;
+    return acknowledged;
+  });
+  const deps = { ...f.deps, initializeProgress, tryReserveDecision: vi.fn(f.deps.tryReserveDecision),
+    tryReserveToolAttempt: vi.fn(f.deps.tryReserveToolAttempt), decide: f.deps.decide.mockReset().mockReturnValue(final) };
+  const pending = invoke(id, deps, request);
+  try {
+    await Promise.race([committed.promise, pending.then(() => { throw new Error('Worker finished before initialization'); })]);
+    expect(writer.releases).toEqual([false]);
+    expect(deps.tryReserveDecision).not.toHaveBeenCalled();
+    expect(deps.decide).not.toHaveBeenCalled();
+    const { rows } = await f.client.query(`SELECT pg_backend_pid() AS pid,
+      max_decisions AS "maxDecisions", max_tool_attempts AS "maxToolAttempts",
+      decisions_reserved AS "decisionsReserved", tool_attempts_reserved AS "toolAttemptsReserved",
+      checkpoint_version AS "checkpointVersion", last_confirmed_step_no AS "lastConfirmedStepNo"
+      FROM run_execution_progress WHERE run_id=$1`, [id]);
+    expect(rows).toHaveLength(1);
+    const { pid, ...initial } = rows[0];
+    expect(writer.pid()).toBeGreaterThan(0);
+    expect(pid).not.toBe(writer.pid());
+    expect(initial).toStrictEqual({ maxDecisions: 2, maxToolAttempts: 0, decisionsReserved: 0,
+      toolAttemptsReserved: 0, checkpointVersion: 0, lastConfirmedStepNo: null });
+    console.info('P4-D after initialization ACK', { writer: writer.pid(), observer: pid, ...initial });
+  } finally {
+    resume.open();
+    await pending;
+  }
+  expect(await pending).toStrictEqual({ kind: 'completed', content: 'done' });
+  const saved = await f.progress.getProgressSnapshot(id);
+  expect(saved).toMatchObject({ runStatus: 'completed', maxDecisions: 2, maxToolAttempts: 0,
+    decisionsReserved: 1, toolAttemptsReserved: 0, checkpointVersion: 1, lastConfirmedStepNo: null });
+  const terminal = await steps(f.client, id);
+  expect(terminal).toStrictEqual([{ step_no: 1, result_kind: 'completed' }]);
+  expect(deps.tryClaimRunLease).toHaveBeenCalledTimes(1);
+  const again = await invoke(id, deps, options);
+  expect(again).toStrictEqual({ kind: 'not_started' });
+  expect(await f.progress.getProgressSnapshot(id)).toStrictEqual(saved);
+  expect(await steps(f.client, id)).toStrictEqual(terminal);
+  expect(deps.tryClaimRunLease).toHaveBeenCalledTimes(2);
+  for (const fn of [initializeProgress, deps.tryReserveDecision, deps.decide]) expect(fn).toHaveBeenCalledTimes(1);
+  for (const fn of [deps.tryReserveToolAttempt, deps.executor.execute, f.handler]) expect(fn).not.toHaveBeenCalled();
+  console.info('P4-D finished', { status: saved?.runStatus, decisionsReserved: saved?.decisionsReserved,
+    toolAttemptsReserved: saved?.toolAttemptsReserved, checkpointVersion: saved?.checkpointVersion,
+    lastConfirmedStepNo: saved?.lastConfirmedStepNo, terminal, again: again.kind,
+    claims: deps.tryClaimRunLease.mock.calls.length, initializations: initializeProgress.mock.calls.length,
+    decisions: deps.decide.mock.calls.length, handlers: f.handler.mock.calls.length });
+}));

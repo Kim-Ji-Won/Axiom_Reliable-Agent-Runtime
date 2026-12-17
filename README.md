@@ -4,7 +4,7 @@
 
 Axiom은 여러 단계로 이루어진 AI 에이전트 작업의 실행 상태와 제어를 관리하기 위한 백엔드 런타임 프로젝트입니다. 모델의 판단과 실제 행동의 실행 권한을 분리하고, 단계적인 개발을 통해 영속적 실행, 도구 검증, 승인 정책, 실행 이력을 갖추는 것을 목표로 합니다.
 
-**현재 단계: P4-C2 — Cooperative Cancellation 로컬 구현·검증 단계. P4-A/B/C1 병합·검증 완료. P3-A~F 병합·main 검증 완료. P0-A1~A4, P1-A~G 및 P2-A~F 병합·검증 완료.** PostgreSQL repository를 사용하는 Run 생성·조회 HTTP API와 공유 Zod 계약을 추가했습니다. 내부 `tryStartRun(id)`와 `tryFinishRun(id, outcome)`으로 `queued → running → completed | failed` 전이를 지원합니다. 내부 one-shot 실행과 최대 5회 결정의 bounded loop를 제공하며 자동 실행·실제 모델 호출은 연결하지 않았으며, 외부 읽기는 아래 P2-F의 명시적 내부 구성에서만 허용합니다.
+**현재 단계: P4-D — Execution Budget Governance 로컬 구현·검증 단계. P4-A/B/C1/C2 병합·검증 완료. P3-A~F 병합·main 검증 완료. P0-A1~A4, P1-A~G 및 P2-A~F 병합·검증 완료.** PostgreSQL repository를 사용하는 Run 생성·조회 HTTP API와 공유 Zod 계약을 추가했습니다. 내부 `tryStartRun(id)`와 `tryFinishRun(id, outcome)`으로 `queued → running → completed | failed` 전이를 지원합니다. 내부 one-shot 실행과 최대 5회 결정의 bounded loop를 제공하며 자동 실행·실제 모델 호출은 연결하지 않았으며, 외부 읽기는 아래 P2-F의 명시적 내부 구성에서만 허용합니다.
 
 ## Overview · 프로젝트 개요
 
@@ -723,7 +723,7 @@ Grant는 메모리에만 존재합니다. Terminal 상태에서는 private entry
 
 기존 GET의 네 필드는 그대로이며 status enum에 `cancelled`가 추가됩니다. 상태를 빠짐없이 분기하는 클라이언트는 이 값을 처리해야 합니다. 공개 취소 route는 없습니다. 취소는 논리적 종료입니다. C1 병합 당시에는 Tool 예약이 이미 COMMIT된 뒤 ACK 전달 전에 취소되면 나중에 Handler에 진입할 수 있고, 진행 중인 Decision·Handler도 계속 실행될 수 있습니다. 이후 정상 Step·checkpoint·finalization 쓰기는 차단됩니다. 직접 Executor 호출의 전역 차단, 프로세스 간 외부 실행 차단, 외부 효과의 Exactly-Once 및 rollback은 보장하지 않습니다.
 
-## Cooperative Cancellation · P4-C2 로컬 검토 중
+## Cooperative Cancellation · P4-C2 병합 완료
 
 C1의 Host repository가 Run과 취소 Step을 기록합니다. C2의 lease-bound Decision 및 Tool Runtime은 기존 `findRunById`로 이를 읽습니다. One-shot Worker는 선택한 모드의 결과를 그대로 반환합니다.
 
@@ -738,6 +738,24 @@ C1의 Host repository가 Run과 취소 Step을 기록합니다. C2의 lease-boun
 Host는 동일한 primary PostgreSQL에서 매번 새 READ COMMITTED statement snapshot을 제공해야 합니다. Runtime은 주입된 repository의 출처와 freshness를 입증할 수 없고 replica·cache·장기 REPEATABLE READ snapshot에는 이 전제가 성립하지 않습니다. 각 조회 결과는 그 statement 시점에만 유효해 callback 진입까지 TOCTOU가 남습니다. callback 동안 DB transaction이나 잠금을 유지하지 않으며 이미 시작한 작업은 settlement를 기다립니다. 영원히 끝나지 않는 Promise에서는 다음 관찰도 진행되지 않습니다.
 
 한 호출의 Run 조회 상한은 `3 × maxDecisions + 2 × maxToolAttempts`로 두 모드에서 각각 15회와 17회입니다. running 조회 이후에도 기존 Lease·CAS·Tool 권한 검사가 적용됩니다. 예약만으로 외부 실행을 입증할 수 없습니다. Direct Executor와 기존 P0~P2 Runtime은 각자의 실행 계약을 유지합니다.
+
+## Execution Budget Governance · P4-D 로컬 구현·검증 단계
+
+신뢰된 Host는 `createBudgetedOneShotWorker`로 Run별 Decision·Tool 예약 상한을 고정할 수 있습니다. 아래 예시에서 `deps`는 기존 Decision 전용 Worker 의존성이며 `runId`와 `ownerId`는 UUID입니다.
+
+```ts
+import { createBudgetedOneShotWorker } from './apps/api/src/runtime/run-budgeted-one-shot-worker.js';
+
+const run = createBudgetedOneShotWorker({ kind: 'limits', maxDecisions: 2, maxToolAttempts: 0 });
+const options = { mode: 'decision_only', ownerId, leaseSeconds: 30, maxToolAttempts: 0 } as const;
+
+await run(runId, deps, { ...options, maxDecisions: 3 }); // exceeds_policy
+await run(runId, deps, { ...options, maxDecisions: 1 }); // Worker에 1/0 위임
+```
+
+- 정책 미설정(`undefined`)과 `deny_all`은 각각 `missing_policy`와 `host_denied`로 거부합니다. `limits`는 기존 입력 검증을 먼저 적용합니다. 유효한 요청이 한 축이라도 상한을 넘으면 Fresh Claim 전에 요청 전체를 `{ kind: 'execution_budget_denied', reason: 'exceeds_policy' }`로 거부합니다. DB 접근과 콜백 호출이 없어 queued Run은 그대로 남습니다.
+- 두 번째 호출은 별개의 명시적 요청입니다. Worker에 요청값을 그대로 한 번 전달하므로 Fresh Claim과 초기화가 성공하면 DB 상한은 `1/0`입니다. 실행 중 예약 소진은 기존 `decision_limit_exceeded` 또는 `tool_execution_limit_exceeded`로 처리합니다. 예약은 환불하지 않으며 자동 재시도·재개하지 않습니다.
+- Tool 상한 0도 Decision은 허용합니다. `tool_enabled`의 의존성 요건은 유지됩니다. Host 검사는 사용자 동의, Tool 권한·Grant, Lease를 대신하지 않으며 공용 예산이나 실행 성공을 보장하지 않습니다. 이 정책은 새 진입점을 선택한 호출에만 적용합니다. 직접 Worker·Legacy·Executor 호출은 기존 계약을 따릅니다.
 
 ## Run HTTP API · 생성과 조회
 
@@ -779,7 +797,7 @@ health 테스트는 `app.inject()`를 사용하며 실제 TCP 포트를 열지 �
 
 ## Roadmap · 개발 계획
 
-아래는 단계별 개발 방향입니다. P0-A1~A4, P1-A~G 및 P2-A~F는 병합·검증 완료됐으며 P3-A~F는 병합·검증 완료됐고 P4-A/B/C1은 병합 완료, P4-C2는 로컬 구현·검증 단계입니다. 또한, 요구사항과 검증 결과에 따라 세부 범위가 조정될 수 있습니다.
+아래는 단계별 개발 방향입니다. P0-A1~A4, P1-A~G 및 P2-A~F는 병합·검증 완료됐으며 P3-A~F는 병합·검증 완료됐고 P4-A/B/C1/C2는 병합 완료, P4-D는 로컬 구현·검증 단계입니다. 또한, 요구사항과 검증 결과에 따라 세부 범위가 조정될 수 있습니다.
 
 | 단계 | 목표 | 상태 |
 | --- | --- | --- |
@@ -787,7 +805,7 @@ health 테스트는 `app.inject()`를 사용하며 실제 TCP 포트를 열지 �
 | P1 — Core Runtime | 실행 상태 머신, 모델 결정 계약, 실행 루프와 단계 기록 | P1-A~G 완료; 추가 실행 기능은 후속 범위 |
 | P2 — Tool System | 도구 등록, 입력 검증, 실행 결과 저장, 첫 외부 연동 | P2-A~F 병합·main 검증 완료 |
 | P3 — Durable Execution | 체크포인트, 재시도, 워커, 복구와 멱등성 | P3-A~F 완료 |
-| P4 — Safety & Governance | 사용자 승인, 권한, 취소와 실행 예산 | P4-A/B/C1 완료 · P4-C2 로컬 검토 중 |
+| P4 — Safety & Governance | 사용자 승인, 권한, 취소와 실행 예산 | P4-A/B/C1/C2 완료 · P4-D 로컬 검토 중 |
 | P5 — Observability | 실행 타임라인, 메트릭, 트레이싱 | 예정 |
 | P6 — Production Runtime | 다중 모델, 분산 실행, 동시성 제어와 테넌트 격리 | 예정 |
 
