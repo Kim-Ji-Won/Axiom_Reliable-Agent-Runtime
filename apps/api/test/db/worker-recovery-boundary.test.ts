@@ -7,7 +7,7 @@ import { createToolRegistry } from '../../src/tools/tool-registry.js';
 import { createInMemoryToolExecutor } from '../../src/tools/in-memory-tool-executor.js';
 import { createRunToolStepRecorder } from '../../src/persistence/run-tool-step-recorder.js';
 import { randomUUID } from 'node:crypto';
-import type { PoolClient } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import * as preflight from '../../src/tools/tool-dispatch-preflight.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { assertDatabaseIdentity, readDatabaseUrl } from '../../../../db/connection.js';
@@ -23,6 +23,7 @@ import type { LeaseToolDependencies } from '../../src/runtime/run-lease-bounded-
 import * as worker from '../../src/runtime/run-one-shot-worker.js';
 import { createBudgetedOneShotWorker } from '../../src/runtime/run-budgeted-one-shot-worker.js';
 import { runOneShotWorker as execute } from '../../src/runtime/run-one-shot-worker.js';
+import { createRunObservationRepository } from '../../src/persistence/run-observation-repository.js';
 import { createRunRecoveryInspectionRepository } from '../../src/persistence/run-recovery-inspection-repository.js';
 
 const options = { mode: 'tool_enabled', ownerId: randomUUID(), leaseSeconds: 30, maxDecisions: 2, maxToolAttempts: 1 } as const;
@@ -50,7 +51,8 @@ function repositories(client: PoolClient, db: { connect(): Promise<PoolClient> }
     tryFinalizeWithStepWithLease: createAtomicRunFinalizer(db).tryFinalizeWithStepWithLease,
     decide: vi.fn<LeaseToolDependencies['decide']>().mockReturnValueOnce(request).mockReturnValue(final),
   };
-  return { client, db, deps, runs, progress, leases, handler, inspect: createRunRecoveryInspectionRepository(client).inspectRunRecovery };
+  const { observeRun } = createRunObservationRepository(client);
+  return { client, db, deps, runs, progress, leases, handler, observeRun, inspect: createRunRecoveryInspectionRepository(client).inspectRunRecovery };
 }
 
 async function withSchema(test: (f: ReturnType<typeof repositories>, id: string, host: CancellationDb) => Promise<void>) {
@@ -60,6 +62,7 @@ async function withSchema(test: (f: ReturnType<typeof repositories>, id: string,
   const schema = 'axiom_test_' + randomUUID().replaceAll('-', '');
   let observer: PoolClient | undefined;
   let created = false;
+  const errors: unknown[] = [];
   try {
     observer = await pool.connect();
     await assertDatabaseIdentity(observer, 'test');
@@ -81,10 +84,31 @@ async function withSchema(test: (f: ReturnType<typeof repositories>, id: string,
     await test(f, run.id, scoped(hostPool));
     expect(hostPool.totalCount).toBe(hostPool.idleCount);
     expect(pool.totalCount - pool.idleCount).toBe(1);
-  } finally {
-    try { if (created) await observer!.query(`DROP SCHEMA "${schema}" CASCADE`); }
-    finally { observer?.release(); await Promise.all([pool.end(), hostPool.end()]); }
+  } catch (error) { errors.push(error); }
+  finally {
+    // Keep the fixture failure if teardown also fails. Never reuse a failed
+    // observer for cleanup; a separate verified connection owns that DROP.
+    const failed = errors.length > 0;
+    try { observer?.release(failed); } catch (error) { errors.push(error); }
+    if (created) {
+      let cleanup: PoolClient | undefined;
+      let discard = false;
+      try {
+        cleanup = await pool.connect();
+        await assertDatabaseIdentity(cleanup, 'test');
+        await cleanup.query("SET statement_timeout TO '5s'");
+        await cleanup.query(`DROP SCHEMA "${schema}" CASCADE`);
+      } catch (error) { discard = true; errors.push(error); }
+      finally {
+        try { cleanup?.release(discard); } catch (error) { errors.push(error); }
+      }
+    }
+    for (const closed of await Promise.allSettled([pool.end(), hostPool.end()])) {
+      if (closed.status === 'rejected') errors.push(closed.reason);
+    }
   }
+  if (errors.length > 1) throw new AggregateError(errors, 'Fixture and cleanup failures');
+  if (errors.length) throw errors[0];
 }
 
 async function steps(client: PoolClient, id: string) {
@@ -168,6 +192,10 @@ it.each(losses)('inspects after losing the %s COMMIT response', async (stage, ca
       unconfirmedNonterminalStep: stage === 'appendToolSucceededStepWithLease',
       progress: version === null ? null : { checkpointVersion: version, decisionsReserved: version === 4 ? 2 : Math.min(version, 1),
         toolAttemptsReserved: version >= 2 ? 1 : 0, lastConfirmedStepNo: version >= 3 ? 1 : null } });
+    const observation = await checkedObservation(f, id);
+    expect(observation.inspection).toStrictEqual(before);
+    expect(observation.timeline.items).toHaveLength(count);
+    console.info('P5-A AC-06 simulated lost ACK', { stage, category, count, decisions, tools });
     expect(f.deps.tryClaimRunLease).toHaveBeenCalledTimes(1);
     expect(await execute(id, f.deps, options)).toEqual({ kind: 'not_started' });
     expect(f.deps.tryClaimRunLease).toHaveBeenCalledTimes(2); // One fresh attempt per explicit invocation.
@@ -185,6 +213,9 @@ it('retains ambiguous effect evidence beside a valid failed terminal step', asyn
     unconfirmedNonterminalStep: false, progress: { checkpointVersion: 2, toolAttemptsReserved: 1, lastConfirmedStepNo: null },
     steps: { count: 1, maxStepNo: 1, lastKind: 'tool_failed' } });
   expect(await execute(id, f.deps, options)).toEqual({ kind: 'not_started' });
+  const failed = await checkedObservation(f, id);
+  expect(failed.inspection).toMatchObject({ status: 'failed', category: 'terminal_observed', ambiguousToolAttempt: true });
+  expect(failed.timeline.items.map(s => s.resultKind)).toEqual(['tool_failed']);
   expect(f.handler).toHaveBeenCalledTimes(1);
   expect(f.deps.decide).toHaveBeenCalledTimes(1);
 }));
@@ -205,14 +236,19 @@ it.each([false, true])('triages DB-clock expiry with unconfirmed continued Step=
       lease: 'expired', status: 'running', unconfirmedNonterminalStep: ahead, progress: { lastConfirmedStepNo: null } });
     expect(await execute(id, f.deps, options)).toEqual({ kind: 'not_started' });
     expect(await f.inspect(id)).toEqual(state);
+    expect((await checkedObservation(f, id)).inspection).toStrictEqual(state);
     expect(f.handler).not.toHaveBeenCalled();
     expect(f.deps.decide).not.toHaveBeenCalled();
   }));
 
 it('inspects missing, queued, and legacy-running evidence separately', async () => withSchema(async (f, id) => {
   expect(await f.inspect(randomUUID())).toEqual({ category: 'missing_run' });
+  expect(await f.observeRun(randomUUID())).toStrictEqual({ kind: 'missing_run' });
+  expect(await checkedObservation(f, id)).toMatchObject({ inspection: { category: 'queued_observed',
+    lease: 'absent', progress: null }, timeline: { truncated: false, items: [] } });
   expect(await f.inspect(id)).toMatchObject({ category: 'queued_observed', lease: 'absent', progress: null, steps: { count: 0 } });
   await f.runs.tryStartRun(id);
+  expect((await checkedObservation(f, id)).inspection.category).toBe('legacy_or_inconsistent_manual_review');
   expect(await f.inspect(id)).toMatchObject({ category: 'legacy_or_inconsistent_manual_review', status: 'running', progress: null });
 }));
 
@@ -327,6 +363,7 @@ it.each(['future renewal', 'missing first step', 'wrong terminal'] as const)(
     }
     expect(await f.inspect(id)).toMatchObject({ category: 'legacy_or_inconsistent_manual_review',
       lease: mode === 'future renewal' ? 'invalid_clock' : 'active' });
+    expect((await checkedObservation(f, id)).inspection.category).toBe('legacy_or_inconsistent_manual_review');
     expect(f.deps.decide).not.toHaveBeenCalled();
     expect(f.handler).not.toHaveBeenCalled();
   }));
@@ -446,7 +483,7 @@ it.each(['before claim', 'decision pending', 'handler pending', 'reservation ACK
     const lookup = vi.fn(registry.lookup);
     const proceed = latch();
     const reached = latch();
-    const pause = async () => { reached.open(); await proceed.promise; };
+    const pause = async () => { reached.open(); await bounded(proceed.promise); };
     if (phase === 'handler pending') f.handler.mockImplementationOnce(async () => { await pause(); return output; });
     if (phase === 'decision pending') f.deps.decide.mockReset().mockImplementationOnce(async () => { await pause(); return request; });
     f.deps.executor.execute.mockImplementation(createInMemoryToolExecutor({
@@ -470,10 +507,15 @@ it.each(['before claim', 'decision pending', 'handler pending', 'reservation ACK
     void job.catch(() => {});
     try {
       if (phase !== 'before claim') {
-        await Promise.race([reached.promise, job.then(() => { throw Error('Worker stopped before barrier'); })]);
+        await bounded(Promise.race([reached.promise, job.then(() => { throw Error('Worker stopped before barrier'); })]));
         const calls = phase === 'handler pending' ? 1 : 0;
         expect(f.handler).toHaveBeenCalledTimes(calls);
         expect(gate).toHaveBeenCalledTimes(calls);
+        const pending = await checkedObservation(f, id);
+        expect(pending.timeline.items).toHaveLength(0);
+        expect(pending.inspection.ambiguousToolAttempt).toBe(phase !== 'decision pending');
+        expect(f.handler).toHaveBeenCalledTimes(calls);
+        expect(inspectToolApprovalGrant(grant).kind).toBe(calls ? 'consumed' : 'active');
         const snapshot = await f.progress.getProgressSnapshot(id);
         expect(snapshot).toMatchObject({ decisionsReserved: 1, toolAttemptsReserved: phase === 'decision pending' ? 0 : 1 });
         expect(await cancel.tryCancelRun(id)).toEqual({ kind: 'cancelled', runId: id, stepNo: 1 });
@@ -497,6 +539,14 @@ it.each(['before claim', 'decision pending', 'handler pending', 'reservation ACK
       progress: phase === 'before claim' ? null : { decisionsReserved: 1, toolAttemptsReserved: reserved ? 1 : 0,
         checkpointVersion: reserved ? 2 : 1, lastConfirmedStepNo: null } });
     expect(await steps(f.client, id)).toEqual([{ step_no: 1, result_kind: 'cancelled' }]);
+    const cancelled = await checkedObservation(f, id);
+    expect(cancelled.inspection).toMatchObject({ status: 'cancelled', category: 'terminal_observed',
+      ambiguousToolAttempt: reserved, unconfirmedNonterminalStep: false });
+    expect(cancelled.timeline.items.map(step => step.resultKind)).toEqual(['cancelled']);
+    expect(f.handler).toHaveBeenCalledTimes(admitted ? 1 : 0);
+    expect(inspectToolApprovalGrant(grant).kind).toBe(admitted ? 'consumed' : 'active');
+    if (reserved) console.info('P5-A AC-07', { boundary: admitted ? 'R4' : 'R3', handler: f.handler.mock.calls.length,
+      grant: inspectToolApprovalGrant(grant).kind, ambiguous: cancelled.inspection.ambiguousToolAttempt });
     const reads = { 'before claim': 0, 'decision pending': 3, 'handler pending': 5, 'reservation ACK pending': 4 }[phase];
     expect(statuses).toEqual(reads ? [...Array<string>(reads - 1).fill('running'), 'cancelled'] : []);
     expect(cancelConnection.pid()).toBeGreaterThan(0);
@@ -597,7 +647,7 @@ it.each(['decision_only', 'tool_enabled'] as const)(
         const result = await progress.tryReserveDecision(...args);
         expect(result?.decisionsReserved).toBe(1);
         committed.open();
-        await deliver.promise;
+        await bounded(deliver.promise);
         events.push('Decision ACK');
         return result;
       },
@@ -608,7 +658,10 @@ it.each(['decision_only', 'tool_enabled'] as const)(
         { ...options, mode, maxToolAttempts: 0 });
     const job = dispatch();
     try {
-      await Promise.race([committed.promise, job.then(() => { throw Error('Worker stopped before reservation'); })]);
+      await bounded(Promise.race([committed.promise, job.then(() => { throw Error('Worker stopped before reservation'); })]));
+      const pending = await checkedObservation(f, id);
+      expect(pending.inspection.progress).toMatchObject({ decisionsReserved: 1, toolAttemptsReserved: 0 });
+      expect(decide).not.toHaveBeenCalled();
       expect(await f.progress.getProgressSnapshot(id)).toMatchObject({ decisionsReserved: 1, checkpointVersion: 1 });
       expect(await createRunCancellationRepository(writer.db).tryCancelRun(id)).toStrictEqual({ kind: 'cancelled', runId: id, stepNo: 1 });
       events.push('cancel COMMIT');
@@ -678,14 +731,14 @@ it.each(['R1', 'R3'] as const)('uses a fresh statement after settlement when %s 
         expect(row?.status).toBe('running');
         events.push('SELECT running');
         snapshotReady.open();
-        await deliver.promise;
+        await bounded(deliver.promise);
         events.push('deliver running');
       } else if (row?.status === 'cancelled') events.push('SELECT cancelled');
       return row;
     } };
     const job = execute(id, deps, options);
     try {
-      await Promise.race([snapshotReady.promise, job.then(() => { throw Error('Worker stopped before snapshot'); })]);
+      await bounded(Promise.race([snapshotReady.promise, job.then(() => { throw Error('Worker stopped before snapshot'); })]));
       expect(f.deps.decide).toHaveBeenCalledTimes(tool ? 1 : 0);
       expect(f.handler).not.toHaveBeenCalled();
       expect(await f.progress.getProgressSnapshot(id)).toMatchObject({ decisionsReserved: 1, toolAttemptsReserved: tool ? 1 : 0 });
@@ -704,6 +757,7 @@ it.each(['R1', 'R3'] as const)('uses a fresh statement after settlement when %s 
     expect(await f.inspect(id)).toMatchObject({ status: 'cancelled', ambiguousToolAttempt: tool,
       progress: { decisionsReserved: 1, toolAttemptsReserved: tool ? 1 : 0, lastConfirmedStepNo: null } });
     expect(await steps(f.client, id)).toEqual([{ step_no: 1, result_kind: 'cancelled' }]);
+    expect((await checkedObservation(f, id)).inspection).toMatchObject({ status: 'cancelled', ambiguousToolAttempt: tool });
     console.info('C2 statement snapshot', { boundary, reader, writer: writer.pid(), events,
       decisions: f.deps.decide.mock.calls.length, handlers: f.handler.mock.calls.length, grant: inspectToolApprovalGrant(grant).kind });
   }));
@@ -735,6 +789,7 @@ it('P4-D denies 3/0 before any DB access at Host 2/0 and leaves a fresh Run inta
       (SELECT count(*)::int FROM run_steps WHERE run_id=$1) AS steps,
       (SELECT count(*)::int FROM run_tool_results WHERE run_id=$1) AS results`, [id])).rows[0],
   });
+  const initial = await checkedObservation(f, id);
   const before = await observe();
   expect(before.run?.status).toBe('queued');
   expect(before.counts).toStrictEqual({ leases: 0, progress: 0, steps: 0, results: 0 });
@@ -758,6 +813,9 @@ it('P4-D denies 3/0 before any DB access at Host 2/0 and leaves a fresh Run inta
   }
   const after = await observe();
   expect(after).toStrictEqual(before);
+  const unchanged = await checkedObservation(f, id);
+  expect(unchanged.inspection).toStrictEqual(initial.inspection);
+  expect(unchanged.timeline).toStrictEqual(initial.timeline);
   console.info('P4-D unchanged', { status: after.run?.status, ...after.counts });
 
   // Two explicit calls with one shared Host policy still have independent Run budgets.
@@ -830,3 +888,295 @@ it('P4-D commits requested 2/0 under Host 3/1 before R0 and never reinitializes 
     claims: deps.tryClaimRunLease.mock.calls.length, initializations: initializeProgress.mock.calls.length,
     decisions: deps.decide.mock.calls.length, handlers: f.handler.mock.calls.length });
 }));
+
+// P5-A. Use only while fixture writes are paused or settled. The Inspector is
+// an independent compatibility check, never part of the observation query.
+async function checkedObservation(f: CancellationFixture, id: string) {
+  const value = await f.observeRun(id);
+  if (value.kind !== 'observed') throw Error('Expected an existing Run');
+  expect(value.runId).toBe(id);
+  expect(value.inspection).toStrictEqual(await f.inspect(id));
+  expect(value.observedAt).toMatch(/\.\d{6}Z$/);
+  expect(JSON.stringify(value)).not.toMatch(/private|leaseToken|ownerId|credentials|output|arguments|grant/i);
+  return value;
+}
+
+async function bounded<T>(job: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([job, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(Error('Observation barrier timeout')), 4000);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+async function initialized(f: CancellationFixture, id: string) {
+  const claim = await f.leases.tryClaimRunLease(id, { ownerId: options.ownerId, leaseSeconds: 300 });
+  if (!claim) throw Error('Expected claim');
+  const auth = { ownerId: claim.ownerId, leaseToken: claim.leaseToken };
+  expect(await f.progress.initializeProgress(id, auth, { maxDecisions: 3, maxToolAttempts: 1 })).not.toBeNull();
+  expect(await f.progress.tryReserveDecision(id, auth, 0)).not.toBeNull();
+  return auth;
+}
+
+it.each(['continued', 'tool_succeeded'] as const)('P5-A AC-08 observes %s before and after confirmation', async kind =>
+  withSchema(async (f, id) => {
+    const auth = await initialized(f, id);
+    const tool = kind === 'tool_succeeded';
+    if (tool) expect(await f.progress.tryReserveToolAttempt(id, auth, 1)).not.toBeNull();
+    const version = tool ? 2 : 1;
+    const append = tool ? f.deps.appendToolSucceededStepWithLease : f.deps.appendContinuedStepWithLease;
+    expect(await append(id, auth)).toMatchObject({ stepNo: 1, resultKind: kind });
+    // Withhold the next CAS until an independent reader sees the committed Step.
+    const pending = await checkedObservation(f, id);
+    expect(pending.inspection).toMatchObject({ unconfirmedNonterminalStep: true, ambiguousToolAttempt: false,
+      progress: { lastConfirmedStepNo: null, checkpointVersion: version } });
+    expect(await f.progress.tryConfirmCommittedStep(id, auth, { stepNo: 1, expectedVersion: version })).not.toBeNull();
+    const confirmed = await checkedObservation(f, id);
+    expect(confirmed.inspection).toMatchObject({ unconfirmedNonterminalStep: false,
+      progress: { lastConfirmedStepNo: 1, checkpointVersion: version + 1 } });
+    expect(confirmed.timeline).toStrictEqual(pending.timeline);
+    expect(await f.progress.tryReserveDecision(id, auth, version + 1)).not.toBeNull();
+    const terminal = tool ? 'completed' : 'invalid_decision';
+    expect(await f.deps.tryFinalizeWithStepWithLease(id, terminal, auth)).not.toBeNull();
+    const end = await checkedObservation(f, id);
+    expect(end.timeline.items.map(s => s.resultKind)).toEqual([kind, terminal]);
+    expect(end.inspection).toMatchObject({ category: 'terminal_observed', lease: 'active',
+      status: tool ? 'completed' : 'failed', unconfirmedNonterminalStep: false, progress: { lastConfirmedStepNo: 1 } });
+    expect(await f.progress.getProgressSnapshot(id)).toMatchObject({
+      diagnostic: 'steps_ahead', leaseState: 'run_not_running', lastConfirmedStepNo: 1 });
+    console.info('P5-A AC-08 projection', JSON.stringify({ status: end.inspection.status,
+      category: end.inspection.category, lease: end.inspection.lease, steps: end.inspection.steps,
+      lastConfirmedStepNo: end.inspection.progress?.lastConfirmedStepNo, kinds: end.timeline.items.map(s => s.resultKind),
+      unconfirmedNonterminalStep: end.inspection.unconfirmedNonterminalStep, truncated: end.timeline.truncated }));
+  }));
+
+it('P5-A AC-09 samples the real clock and substitutes a single tick for the microsecond boundaries', async () =>
+  withSchema(async (f, id) => {
+    await initialized(f, id);
+    expect((await checkedObservation(f, id)).inspection.lease).toBe('active');
+    for (const offset of [-1, 0, 1]) {
+      const { rows } = await f.client.query(`SELECT to_char((expires_at + $2::int * interval '1 microsecond')
+        AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS stamp FROM run_execution_leases WHERE run_id=$1`, [id, offset]);
+      const tick: string = rows[0].stamp;
+      const query = vi.fn((sql: string, args: unknown[]) => {
+        expect(sql.match(/clock_timestamp\(\)/g)).toHaveLength(1);
+        return f.client.query(sql.replace('clock_timestamp()', '$2::timestamptz'), [...args, tick]);
+      });
+      const result = await createRunObservationRepository({ query: query as unknown as PoolClient['query'] }).observeRun(id);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ observedAt: tick, inspection: { lease: offset < 0 ? 'active' : 'expired',
+        category: offset < 0 ? 'active_lease_unverified' : 'expired_lease_manual_review' } });
+    }
+    await f.client.query(`UPDATE run_execution_progress SET updated_at=updated_at+interval '1 day' WHERE run_id=$1`, [id]);
+    expect((await checkedObservation(f, id)).inspection.category).toBe('legacy_or_inconsistent_manual_review');
+  }));
+
+it('P5-A AC-09 retains ties, reversed times and sub-ms digits and rejects non-CE Step dates', async () =>
+  withSchema(async (f, id) => {
+    const times = ['2024-03-01T00:00:00.123456Z', '2024-03-01T00:00:00.123456Z',
+      '2024-03-01T00:00:00.123455Z', '2024-02-29T23:59:59.999999Z'];
+    await f.client.query(`INSERT INTO run_steps(run_id,step_no,result_kind,created_at)
+      SELECT $1, n, 'continued', t FROM unnest($2::timestamptz[]) WITH ORDINALITY AS stamps(t,n)`, [id, times]);
+    const value = await checkedObservation(f, id);
+    expect(value.timeline.items).toStrictEqual(times.map((createdAt, i) => ({
+      stepNo: i + 1, resultKind: 'continued', createdAt,
+    })));
+    for (const t of ['infinity', '-infinity', '0001-02-03 04:05:06+00 BC', '10000-01-01 00:00:00+00']) {
+      await f.client.query('UPDATE run_steps SET created_at=$2 WHERE run_id=$1 AND step_no=1', [id, t]);
+      await expect(f.observeRun(id)).rejects.toThrow(/^Invalid Run observation$/);
+    }
+  }));
+
+it('P5-A AC-10 limits only the suffix and diagnoses the hidden prefix across Run boundaries', async () =>
+  withSchema(async (f, id) => {
+    const other = await f.runs.createRun('independent fixture');
+    await f.client.query("INSERT INTO run_steps(run_id,step_no,result_kind) VALUES ($1,2147483647,'cancelled')", [other.id]);
+    const auth = await initialized(f, id);
+    expect(await f.progress.tryReserveToolAttempt(id, auth, 1)).not.toBeNull();
+    let previous = 0;
+    for (const n of [0, 1, 49, 50, 51, 512]) {
+      await f.client.query(`INSERT INTO run_steps(run_id,step_no,result_kind)
+        SELECT $1, i, 'continued' FROM generate_series($2::int,$3::int) i`, [id, previous + 1, n]);
+      previous = n;
+      const reference = await steps(f.client, id);
+      expect(reference).toHaveLength(n);
+      const view = await checkedObservation(f, id);
+      expect(view.inspection.steps).toStrictEqual({ count: n, maxStepNo: n || null, lastKind: n ? 'continued' : null });
+      expect(view.timeline.truncated).toBe(n > 50);
+      expect(view.timeline.items.map(s => ({ step_no: s.stepNo, result_kind: s.resultKind }))).toStrictEqual(reference.slice(-50));
+      expect(view.inspection.category).toBe('ambiguous_attempt_manual_review');
+      expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+    }
+    const tail = (await checkedObservation(f, id)).timeline;
+    for (const [kind, category] of [['tool_succeeded', 'unconfirmed_step_manual_review'],
+      ['completed', 'legacy_or_inconsistent_manual_review']] as const) {
+      await f.client.query('UPDATE run_steps SET result_kind=$2 WHERE run_id=$1 AND step_no=1', [id, kind]);
+      const view = await checkedObservation(f, id);
+      expect(view.timeline).toStrictEqual(tail);
+      expect(view.inspection.category).toBe(category);
+      expect(view.inspection.ambiguousToolAttempt).toBe(kind !== 'tool_succeeded');
+    }
+    await f.client.query('DELETE FROM run_steps WHERE run_id=$1 AND step_no=1', [id]);
+    const gap = await checkedObservation(f, id);
+    expect(gap.timeline).toStrictEqual(tail);
+    expect(gap.inspection).toMatchObject({ category: 'legacy_or_inconsistent_manual_review',
+      steps: { count: 511, maxStepNo: 512 } });
+    expect((await checkedObservation(f, other.id)).timeline.items[0]?.stepNo).toBe(2147483647);
+  }));
+
+type ReadLevel = 'READ COMMITTED' | 'REPEATABLE READ';
+async function readOnly(db: CancellationDb, level: ReadLevel, work: (client: PoolClient) => Promise<void>) {
+  const client = await db.connect();
+  const errors: unknown[] = [];
+  try {
+    await client.query(`BEGIN ISOLATION LEVEL ${level} READ ONLY`);
+    await work(client);
+  } catch (error) { errors.push(error); }
+  finally {
+    let discard = false;
+    try { await client.query('ROLLBACK'); }
+    catch (error) { discard = true; errors.push(error); }
+    try { client.release(discard); } catch (error) { errors.push(error); }
+  }
+  if (errors.length > 1) throw new AggregateError(errors, 'Reader and cleanup failures');
+  if (errors.length) throw errors[0];
+}
+
+it('P5-A AC-11 leaves all five tables intact, including an expired Result, in READ ONLY', async () =>
+  withSchema(async (f, id) => {
+    expect(await execute(id, f.deps, options)).toMatchObject({ kind: 'completed' });
+    // Test-only Result evidence. Never supply this table or the in-memory outcome to the reader.
+    await f.client.query(`INSERT INTO run_tool_results
+      (run_id, step_no, schema_version, status, item_count, created_at, expires_at)
+      VALUES ($1,1,1,'ok',1,statement_timestamp()-interval '2 hours',statement_timestamp()-interval '1 hour')`, [id]);
+    const tables = [
+      ['runs', 'id, status, created_at::text'],
+      ['run_execution_leases', 'run_id, lease_seconds, acquired_at::text, renewed_at::text, expires_at::text'],
+      ['run_execution_progress', 'run_id, checkpoint_version, last_confirmed_step_no, max_decisions, decisions_reserved, max_tool_attempts, tool_attempts_reserved, created_at::text, updated_at::text'],
+      ['run_steps', 'run_id, step_no, result_kind, created_at::text'],
+      ['run_tool_results', 'run_id, step_no, result_kind, schema_version, status, item_count, created_at::text, expires_at::text'],
+    ] as const;
+    async function versions() {
+      const records = [];
+      for (const [table, fields] of tables) {
+        records.push((await f.client.query(`SELECT xmin::text, ctid::text, ${fields} FROM ${table} ORDER BY ctid`)).rows);
+      }
+      return records;
+    }
+    const before = await versions();
+    expect(before.map(rows => rows.length)).toStrictEqual([1, 1, 1, 2, 1]);
+    const statements: string[] = [];
+    await readOnly(f.db, 'READ COMMITTED', async client => {
+      const observe = createRunObservationRepository({ query: ((sql: string, args: unknown[]) => {
+        statements.push(sql);
+        return client.query(sql, args);
+      }) as PoolClient['query'] }).observeRun;
+      const expected = await f.inspect(id);
+      for (let i = 0; i < 2; i++) {
+        const value = await observe(id);
+        if (value.kind !== 'observed') throw Error('Missing fixture');
+        expect(value.inspection).toStrictEqual(expected);
+        expect(value.timeline.items.map(s => s.resultKind)).toEqual(['tool_succeeded', 'completed']);
+        expect(JSON.stringify(value)).not.toMatch(/private|ownerId|leaseToken|safeResult|expiresAt|itemCount/);
+      }
+      expect(statements).toHaveLength(2);
+      for (const sql of statements) {
+        expect(sql.match(/clock_timestamp\(\)/gi)).toHaveLength(1);
+        expect(sql).not.toMatch(/\b(task|owner_id|lease_token|arguments|output|run_tool_results|insert|update|delete|lock|share)\b/i);
+      }
+      // The caller can still use its own transaction after a decode failure.
+      const malformed = createRunObservationRepository({ query: (async (sql: string, args: unknown[]) => {
+        const res = await client.query(sql, args);
+        res.rows[0].extra = 'private';
+        return res;
+      }) as PoolClient['query'] });
+      await expect(malformed.observeRun(id)).rejects.toThrow(/^Invalid Run observation$/);
+      expect((await client.query('SHOW transaction_read_only')).rows[0].transaction_read_only).toBe('on');
+      await client.query('SET LOCAL search_path TO pg_catalog');
+      await expect(observe(id)).rejects.toThrow(/^Run observation query failed$/);
+      expect(statements).toHaveLength(3);
+      // The failed statement left this borrowed transaction aborted for its owner to roll back.
+      await expect(client.query('SELECT 1')).rejects.toMatchObject({ code: '25P02' });
+    });
+    expect(await versions()).toStrictEqual(before);
+    expect(f.deps.decide).toHaveBeenCalledTimes(2);
+    expect(f.deps.executor.execute).toHaveBeenCalledTimes(1);
+    expect(f.handler).toHaveBeenCalledTimes(1);
+    console.info('P5-A AC-11 unchanged row versions', before.map(rows => rows.length));
+  }));
+
+it('P5-A AC-11 returns each Pool.query checkout once on success, malformed data and SQL failure', async () =>
+  withSchema(async (f, id) => {
+    const schema: string = (await f.client.query('SELECT current_schema() AS name')).rows[0].name;
+    if (!/^axiom_test_[0-9a-f]{32}$/.test(schema)) throw Error('Expected isolated schema');
+    const pool = new Pool({ connectionString: readDatabaseUrl('test'), max: 1, connectionTimeoutMillis: 5000,
+      options: `-c search_path=${schema} -c statement_timeout=5000 -c default_transaction_read_only=on` });
+    try {
+      const check = await pool.connect();
+      try { await assertDatabaseIdentity(check, 'test'); } finally { check.release(); }
+      const releases: boolean[] = [];
+      let acquired = 0;
+      pool.on('acquire', () => { acquired++; });
+      pool.on('release', error => { releases.push(Boolean(error)); });
+      const { observeRun } = createRunObservationRepository(pool);
+      expect(await observeRun(id)).toMatchObject({ kind: 'observed', timeline: { items: [] } });
+      await f.client.query("INSERT INTO run_steps(run_id,step_no,result_kind,created_at) VALUES ($1,1,'continued','infinity')", [id]);
+      await expect(observeRun(id)).rejects.toThrow(/^Invalid Run observation$/);
+      // Change only this private, one-client pool's search path to force an actual relation error.
+      await pool.query('SET search_path TO pg_catalog');
+      await expect(observeRun(id)).rejects.toThrow(/^Run observation query failed$/);
+      expect(acquired).toBe(4);
+      expect(releases).toStrictEqual([false, false, false, true]);
+      expect(pool.waitingCount).toBe(0);
+      expect(pool.totalCount).toBe(pool.idleCount);
+    } finally { await pool.end(); }
+  }));
+
+for (const level of ['READ COMMITTED', 'REPEATABLE READ'] as const) {
+  it.each(['completed', 'cancelled'] as const)(`P5-A AC-12 ${level} sees an atomic %s pair across COMMIT`, async terminal =>
+    withSchema(async (f, id, host) => {
+      const auth = await initialized(f, id);
+      const ready = latch();
+      const resume = latch();
+      const writer = observeConnection(host, async () => { ready.open(); await bounded(resume.promise); });
+      const before = { status: 'running', category: 'active_lease_unverified',
+        steps: { count: 0, maxStepNo: null, lastKind: null } };
+      const after = { status: terminal, category: 'terminal_observed',
+        steps: { count: 1, maxStepNo: 1, lastKind: terminal } };
+      const states: string[] = [];
+      async function check(client: PoolClient, visible: boolean) {
+        const value = await createRunObservationRepository(client).observeRun(id);
+        if (value.kind !== 'observed') throw Error('Missing fixture');
+        expect(value.inspection).toMatchObject(visible ? after : before);
+        expect(value.inspection.progress).toMatchObject({ checkpointVersion: 1, lastConfirmedStepNo: null });
+        expect(value.timeline.truncated).toBe(false);
+        expect(value.timeline.items.map(s => [s.stepNo, s.resultKind])).toStrictEqual(visible ? [[1, terminal]] : []);
+        states.push(value.inspection.status + '/' + value.timeline.items.length);
+      }
+      let readerPid = 0;
+      await readOnly(f.db, level, async client => {
+        readerPid = (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+        expect((await client.query('SHOW transaction_isolation')).rows[0].transaction_isolation).toBe(level.toLowerCase());
+        const job = terminal === 'cancelled'
+          ? createRunCancellationRepository(writer.db).tryCancelRun(id)
+          : createAtomicRunFinalizer(writer.db).tryFinalizeWithStepWithLease(id, terminal, auth);
+        try {
+          await bounded(Promise.race([ready.promise, job.then(() => { throw Error('Writer stopped before barrier'); })]));
+          expect(writer.pid()).toBeGreaterThan(0);
+          expect(writer.pid()).not.toBe(readerPid);
+          await check(client, false);
+          resume.open();
+          expect(await job).not.toBeNull();
+          await check(client, level === 'READ COMMITTED');
+        } finally {
+          resume.open();
+          await Promise.allSettled([job]);
+        }
+      });
+      expect(writer.releases).toStrictEqual([false]);
+      await check(f.client, true);
+      expect(await steps(f.client, id)).toStrictEqual([{ step_no: 1, result_kind: terminal }]);
+      console.info('P5-A AC-12 committed pair', JSON.stringify({ level, terminal, readerPid, writerPid: writer.pid(), states }));
+    }));
+}

@@ -4,7 +4,7 @@
 
 Axiom은 여러 단계로 이루어진 AI 에이전트 작업의 실행 상태와 제어를 관리하기 위한 백엔드 런타임 프로젝트입니다. 모델의 판단과 실제 행동의 실행 권한을 분리하고, 단계적인 개발을 통해 영속적 실행, 도구 검증, 승인 정책, 실행 이력을 갖추는 것을 목표로 합니다.
 
-**현재 단계: P4-D — Execution Budget Governance 로컬 구현·검증 단계. P4-A/B/C1/C2 병합·검증 완료. P3-A~F 병합·main 검증 완료. P0-A1~A4, P1-A~G 및 P2-A~F 병합·검증 완료.** PostgreSQL repository를 사용하는 Run 생성·조회 HTTP API와 공유 Zod 계약을 추가했습니다. 내부 `tryStartRun(id)`와 `tryFinishRun(id, outcome)`으로 `queued → running → completed | failed` 전이를 지원합니다. 내부 one-shot 실행과 최대 5회 결정의 bounded loop를 제공하며 자동 실행·실제 모델 호출은 연결하지 않았으며, 외부 읽기는 아래 P2-F의 명시적 내부 구성에서만 허용합니다.
+**현재 단계는 P5-A — Run 관찰 및 Step 타임라인 로컬 구현·검토 단계입니다. P4-A/B/C1/C2/D 병합·main 검증 완료. P3-A~F 병합·main 검증 완료. P0-A1~A4, P1-A~G 및 P2-A~F 병합·검증 완료.** PostgreSQL repository를 사용하는 Run 생성·조회 HTTP API와 공유 Zod 계약을 추가했습니다. 내부 `tryStartRun(id)`와 `tryFinishRun(id, outcome)`으로 `queued → running → completed | failed` 전이를 지원합니다. 내부 one-shot 실행과 최대 5회 결정의 bounded loop를 제공하며 자동 실행·실제 모델 호출은 연결하지 않았으며, 외부 읽기는 아래 P2-F의 명시적 내부 구성에서만 허용합니다.
 
 ## Overview · 프로젝트 개요
 
@@ -48,7 +48,7 @@ Axiom은 이러한 실행 제어를 담당하는 공통 Runtime을 지향합니�
 
 `/health`는 **API liveness**만 나타냅니다. 데이터베이스 readiness나 외부 의존성의 정상 동작을 확인하지 않습니다.
 
-P0-A2에서는 PostgreSQL 개발·테스트 환경, 마이그레이션, Run repository와 DB 통합 테스트를 추가했습니다. P0-A3에서는 Run 생성·조회 API를 추가했습니다. 모델 호출, 외부 쓰기 도구 실행, 워커, 사용자 승인 정책과 durable execution은 향후 구현 범위입니다. 현재 단계는 로컬 개발 기반이며 production readiness를 보장하지 않습니다.
+P0-A2에서는 PostgreSQL 개발·테스트 환경, 마이그레이션, Run repository와 DB 통합 테스트를 추가했습니다. P0-A3에서는 Run 생성·조회 API를 추가했습니다. 내부 one-shot Worker와 Host 승인 정책을 지원합니다. 실제 모델 호출, 외부 쓰기 도구, 상시 운영 Worker와 자동 복구는 후속 범위입니다. 현재 단계는 로컬 개발 기반이며 production readiness를 보장하지 않습니다.
 
 ## Architecture · 프로젝트 구조
 
@@ -739,7 +739,7 @@ Host는 동일한 primary PostgreSQL에서 매번 새 READ COMMITTED statement s
 
 한 호출의 Run 조회 상한은 `3 × maxDecisions + 2 × maxToolAttempts`로 두 모드에서 각각 15회와 17회입니다. running 조회 이후에도 기존 Lease·CAS·Tool 권한 검사가 적용됩니다. 예약만으로 외부 실행을 입증할 수 없습니다. Direct Executor와 기존 P0~P2 Runtime은 각자의 실행 계약을 유지합니다.
 
-## Execution Budget Governance · P4-D 로컬 구현·검증 단계
+## Execution Budget Governance · P4-D 병합·main 검증 완료
 
 신뢰된 Host는 `createBudgetedOneShotWorker`로 Run별 Decision·Tool 예약 상한을 고정할 수 있습니다. 아래 예시에서 `deps`는 기존 Decision 전용 Worker 의존성이며 `runId`와 `ownerId`는 UUID입니다.
 
@@ -756,6 +756,34 @@ await run(runId, deps, { ...options, maxDecisions: 1 }); // Worker에 1/0 위임
 - 정책 미설정(`undefined`)과 `deny_all`은 각각 `missing_policy`와 `host_denied`로 거부합니다. `limits`는 기존 입력 검증을 먼저 적용합니다. 유효한 요청이 한 축이라도 상한을 넘으면 Fresh Claim 전에 요청 전체를 `{ kind: 'execution_budget_denied', reason: 'exceeds_policy' }`로 거부합니다. DB 접근과 콜백 호출이 없어 queued Run은 그대로 남습니다.
 - 두 번째 호출은 별개의 명시적 요청입니다. Worker에 요청값을 그대로 한 번 전달하므로 Fresh Claim과 초기화가 성공하면 DB 상한은 `1/0`입니다. 실행 중 예약 소진은 기존 `decision_limit_exceeded` 또는 `tool_execution_limit_exceeded`로 처리합니다. 예약은 환불하지 않으며 자동 재시도·재개하지 않습니다.
 - Tool 상한 0도 Decision은 허용합니다. `tool_enabled`의 의존성 요건은 유지됩니다. Host 검사는 사용자 동의, Tool 권한·Grant, Lease를 대신하지 않으며 공용 예산이나 실행 성공을 보장하지 않습니다. 이 정책은 새 진입점을 선택한 호출에만 적용합니다. 직접 Worker·Legacy·Executor 호출은 기존 계약을 따릅니다.
+
+## Read-Only Run Observation & Persisted Step Timeline · P5-A 로컬 구현, 병합 전
+
+신뢰된 Host가 읽기 권한을 확인한 Run 하나의 진단과 최근 저장된 Step을 함께 조회합니다. 기존 Recovery Inspector의 집계만으로 구분하기 어려운 중간 Step의 순서를 확인할 수 있습니다. 공개 HTTP API는 그대로입니다.
+
+```ts
+// apps/api/src 내부의 호출 예시. pool과 runId는 Host가 제공합니다.
+import { createRunObservationRepository } from './persistence/run-observation-repository.js';
+
+const { observeRun } = createRunObservationRepository(pool);
+const view = await observeRun(runId);
+if (view.kind === 'observed') {
+  const { count } = view.inspection.steps;
+  const { items, truncated } = view.timeline;
+  // items는 stepNo 오름차순입니다. 생략된 저장 행 수는 count - items.length입니다.
+}
+```
+
+UUID 문자열 하나만 받습니다. 유효하지 않은 입력이나 추가 인자는 DB 접근 전에 `Invalid observation Run ID`로 거부합니다. 조회 실패는 `Run observation query failed`, 응답 계약 위반은 `Invalid Run observation`으로 reject합니다. 내부 재시도는 없습니다.
+
+- 성공한 조회에서 Run이 없으면 `{ kind: 'missing_run' }`을 반환합니다. Run이 있으면 `{ kind: 'observed', runId, observedAt, inspection, timeline }`을 반환합니다. 중첩 객체와 배열까지 동결합니다.
+- `inspection`은 P3-F의 상태·Lease·Progress·전체 Step 집계와 분류, 두 독립 경고를 유지합니다. `timeline.items`는 실제 마지막 **최대 50개**의 `{ stepNo, resultKind, createdAt }`입니다. 이력이 없으면 빈 배열입니다. 전체 저장 건수가 50을 넘을 때만 `timeline.truncated`가 true입니다. 예를 들어 연속 51건이면 전체 수는 51이고 목록은 2~51번입니다. 페이지 탐색은 지원하지 않습니다.
+- 한 SELECT의 동일한 snapshot에서 전체 이력을 집계하고 최근 목록을 따로 제한합니다. 반환 JSON은 공백 없이 UTF-8 8,192 bytes 이내입니다. 전체 집계 비용은 이력 길이에 따라 증가할 수 있습니다. Pool은 연결을 자체 관리하며 빌린 client는 호출자가 transaction과 반환을 관리합니다.
+- `observedAt`은 Lease와 Progress 판정에 함께 쓰인 DB 시계 표본입니다. `createdAt`은 Step의 저장 시각 필드입니다. 기본값은 transaction 시작 시각이고 취소 표식은 기록 시점의 DB 시각을 씁니다. 둘 다 UTC 소수 6자리입니다. 동률·역행에도 순번을 유지합니다. 이 값으로 snapshot 획득·COMMIT·ACK·Handler 실행 시각이나 소요 시간을 확정할 수 없습니다.
+
+예를 들어 Tool 예약 뒤 취소 표식만 남으면 `terminal_observed`와 `ambiguousToolAttempt: true`가 함께 나올 수 있습니다. R3에서 진입을 막았는지 R4에서 이미 실행된 뒤 취소를 봤는지 구별할 수 없습니다. 예약 수는 호출·성공·비용을 보장하지 않습니다. queued 이력만으로 과거 Host 예산 거부도 알 수 없습니다.
+
+관찰은 task·Tool 원문·저장된 Tool Result·ownerId·token·Grant·정책을 읽지 않습니다. TTL 정리, 실행, 권한 부여, 자동 재시도·재개·복구를 수행하지 않습니다. 결과는 즉시 오래될 수 있으며 기존 Runtime의 R0~R4 새 조회를 대체할 수 없습니다. 응답을 원문으로 로그에 남기지 마세요.
 
 ## Run HTTP API · 생성과 조회
 
@@ -797,7 +825,7 @@ health 테스트는 `app.inject()`를 사용하며 실제 TCP 포트를 열지 �
 
 ## Roadmap · 개발 계획
 
-아래는 단계별 개발 방향입니다. P0-A1~A4, P1-A~G 및 P2-A~F는 병합·검증 완료됐으며 P3-A~F는 병합·검증 완료됐고 P4-A/B/C1/C2는 병합 완료, P4-D는 로컬 구현·검증 단계입니다. 또한, 요구사항과 검증 결과에 따라 세부 범위가 조정될 수 있습니다.
+아래는 단계별 개발 방향입니다. P0-A1~A4, P1-A~G 및 P2-A~F는 병합·검증 완료됐으며 P3-A~F는 병합·검증 완료됐고 P4-A/B/C1/C2/D는 병합·main 검증을 마쳤습니다. P5-A는 로컬 검토 단계입니다. 또한, 요구사항과 검증 결과에 따라 세부 범위가 조정될 수 있습니다.
 
 | 단계 | 목표 | 상태 |
 | --- | --- | --- |
@@ -805,8 +833,8 @@ health 테스트는 `app.inject()`를 사용하며 실제 TCP 포트를 열지 �
 | P1 — Core Runtime | 실행 상태 머신, 모델 결정 계약, 실행 루프와 단계 기록 | P1-A~G 완료; 추가 실행 기능은 후속 범위 |
 | P2 — Tool System | 도구 등록, 입력 검증, 실행 결과 저장, 첫 외부 연동 | P2-A~F 병합·main 검증 완료 |
 | P3 — Durable Execution | 체크포인트, 재시도, 워커, 복구와 멱등성 | P3-A~F 완료 |
-| P4 — Safety & Governance | 사용자 승인, 권한, 취소와 실행 예산 | P4-A/B/C1/C2 완료 · P4-D 로컬 검토 중 |
-| P5 — Observability | 실행 타임라인, 메트릭, 트레이싱 | 예정 |
+| P4 — Safety & Governance | 사용자 승인, 권한, 취소와 실행 예산 | P4-A/B/C1/C2/D 병합·main 검증 완료 |
+| P5 — Observability | 실행 타임라인, 메트릭, 트레이싱 | P5-A 로컬 구현·검토 중 · 메트릭과 트레이싱은 예정 |
 | P6 — Production Runtime | 다중 모델, 분산 실행, 동시성 제어와 테넌트 격리 | 예정 |
 
 현재 런타임 의존성은 Fastify, pg와 Zod이며, migration에는 개발 의존성인 node-pg-migrate를 사용합니다. Redis·큐 등 추가 인프라는 구체적인 요구가 생겼을 때 검토합니다.
